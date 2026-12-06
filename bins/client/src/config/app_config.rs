@@ -1,3 +1,4 @@
+use crate::config::applications_config::ApplicationsConfig;
 use crate::config::config_parts::client_config::ClientConfig;
 use crate::config::toml_config::TomlConfig;
 use anyhow::{Result, anyhow};
@@ -13,13 +14,26 @@ pub struct AppConfig {
     version: &'static str,
     #[getset(get = "pub")]
     toml_config: TomlConfig,
+    #[getset(get = "pub")]
+    applications_config: Option<ApplicationsConfig>,
 }
 
 impl AppConfig {
-    pub fn load_from_path(path: PathBuf) -> Result<AppConfig> {
+    pub fn load_from_path(path: PathBuf, applications_path: PathBuf) -> Result<AppConfig> {
+        let applications_config = if applications_path.exists() {
+            Some(ApplicationsConfig::load_from_path(&applications_path)?)
+        } else {
+            log::info!(
+                "No applications config found at '{:?}', application monitoring disabled",
+                applications_path
+            );
+            None
+        };
+
         let config = AppConfig {
             version: env!("CARGO_PKG_VERSION"),
             toml_config: TomlConfig::load_from_path(&path)?,
+            applications_config,
         };
 
         log::debug!("Config loaded from '{:?}'", path);
@@ -62,7 +76,6 @@ impl AppConfig {
 mod tests {
     use crate::config::app_config::AppConfig;
     use std::env;
-    use std::path::PathBuf;
 
     #[ignore = "Needs config for this to work"]
     #[test]
@@ -74,7 +87,8 @@ mod tests {
             .parent()
             .unwrap()
             .join("observer.toml");
-        let app_config = AppConfig::load_from_path(config_path).unwrap();
+        let applications_path = config_path.with_file_name("applications.toml");
+        let app_config = AppConfig::load_from_path(config_path, applications_path).unwrap();
         println!("Path: {:#?}", app_config);
     }
 }

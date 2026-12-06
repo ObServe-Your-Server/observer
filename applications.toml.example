@@ -1,0 +1,25 @@
+[defaults]
+interval_secs = 30        # rules.applications.checkIntervalMs
+timeout_secs  = 10        # must be < interval_secs
+retries       = 0         # consecutive failures before DOWN
+notify        = true
+
+[[application]]
+name = "Observe Web"
+slug = "observe-web-prod"
+type = "http"
+url  = "https://web.observe.vision"
+method = "GET"                      # optional
+accepted_status_codes = ["200-299"] # optional
+keyword = "ObServe"                 # optional → "HTTP(s) - Keyword"
+invert_keyword = false
+ignore_tls_errors = false
+max_redirects = 10
+interval_secs = 60                  # per-app override
+
+[[application]]
+name = "Postgres"
+slug = "db-prod"
+type = "tcp"
+host = "10.0.0.5"
+port = 5432
