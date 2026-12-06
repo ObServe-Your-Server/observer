@@ -67,6 +67,7 @@ impl SchedulingMaster {
             &config.toml_config().client_config().base_server_grpc_url,
             &config.toml_config().client_config().api_key,
             storage_engine.clone(),
+            config.applications_config().clone().map(Arc::new),
         );
 
         // -------------- first add essential jobs --------------
@@ -97,7 +98,7 @@ impl SchedulingMaster {
         if let Some(applications_config) = config.applications_config() {
             let defaults = applications_config.defaults();
             for application in applications_config.applications() {
-                let interval_secs = application.interval_secs.unwrap_or(defaults.interval_secs);
+                let interval_secs = application.interval_secs(defaults);
                 let application_check_job = Job::new(
                     format!("Application [{}]", application.slug),
                     Box::new(ApplicationCheckJob::new(

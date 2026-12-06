@@ -2,6 +2,7 @@ syntax = "proto3";
 
 package observer.v1;
 
+import "observer/v1/metrics/application.proto";
 import "observer/v1/metrics/container_runtime.proto";
 import "observer/v1/metrics/cpu.proto";
 import "observer/v1/metrics/error_stats.proto";
@@ -38,5 +39,7 @@ message MetricsRequest {
     observer.v1.statistics.RecapRequest recap_request = 12;
 
     FullRequest full_request = 13;
+
+    observer.v1.metrics.ApplicationRequest application_request = 14;
   }
 }

@@ -1,0 +1,52 @@
+syntax = "proto3";
+
+package observer.v1.metrics;
+
+import "google/protobuf/timestamp.proto";
+
+// request
+message ApplicationRequest {
+  uint32 history_count = 1;
+  int64 availability_window_secs = 2;
+}
+
+// response
+message ApplicationResponse {
+  repeated Application items = 1;
+}
+
+enum ApplicationStatus {
+  APPLICATION_STATUS_UNSPECIFIED = 0;
+  APPLICATION_STATUS_ONLINE = 1;
+  APPLICATION_STATUS_OFFLINE = 2;
+  APPLICATION_STATUS_UNKNOWN = 3;
+  APPLICATION_STATUS_MAINTENANCE = 4;
+}
+
+enum CheckResult {
+  CHECK_RESULT_UNSPECIFIED = 0;
+  CHECK_RESULT_UP = 1;
+  CHECK_RESULT_PENDING = 2;
+  CHECK_RESULT_DOWN = 3;
+  CHECK_RESULT_MAINTENANCE = 4;
+}
+
+message Application {
+  string slug = 1;
+  string name = 2;
+  string target = 3;
+  uint32 interval_secs = 4;
+  optional double availability_percent = 5;
+  ApplicationStatus status = 6;
+  bool under_maintenance = 7;
+  repeated ApplicationCheck checks = 8;
+  google.protobuf.Timestamp next_check_at = 9;
+}
+
+message ApplicationCheck {
+  CheckResult result = 1;
+  optional uint32 latency_ms = 2;
+  optional uint32 status_code = 3;
+  string message = 4;
+  google.protobuf.Timestamp checked_at = 5;
+}

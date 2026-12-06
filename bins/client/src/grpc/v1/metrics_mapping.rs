@@ -1,14 +1,15 @@
 //! Converts SeaORM entity models (as stored in the DB) into the proto metric types.
 
 use crate::entities::{
-    container_runtime_stats, container_stats, cpu_core_stats, cpu_stats, error, memory_stats,
-    network_stats, partition_entry, partition_stats, process_stats, processes_stats,
+    application_checks, container_runtime_stats, container_stats, cpu_core_stats, cpu_stats, error,
+    memory_stats, network_stats, partition_entry, partition_stats, process_stats, processes_stats,
     speedtest_stats, system_stats, tunnel_access_log,
 };
 use crate::grpc::v1::metrics::{
-    ContainerMetrics, ContainerRuntimeMetrics, CoreMetrics, CpuMetrics, ErrorStatsMetrics,
-    MemoryMetrics, NetworkMetrics, PartitionEntry, PartitionMetrics, ProcessStats,
-    ProcessStatsKind, ProcessesStats, SpeedtestMetrics, SystemMetrics, TunnelAccessLogMetrics,
+    ApplicationCheck, CheckResult, ContainerMetrics, ContainerRuntimeMetrics, CoreMetrics,
+    CpuMetrics, ErrorStatsMetrics, MemoryMetrics, NetworkMetrics, PartitionEntry, PartitionMetrics,
+    ProcessStats, ProcessStatsKind, ProcessesStats, SpeedtestMetrics, SystemMetrics,
+    TunnelAccessLogMetrics,
 };
 
 fn to_timestamp(time: chrono::DateTime<chrono::FixedOffset>) -> prost_types::Timestamp {
@@ -130,6 +131,23 @@ pub fn speedtest_metrics(speedtest: speedtest_stats::Model) -> SpeedtestMetrics 
         upload_mbps: speedtest.upload_mbps,
         ping_ms: speedtest.ping_ms,
         collected_at: Some(to_timestamp(speedtest.collected_at)),
+    }
+}
+
+pub fn application_check(check: application_checks::Model) -> ApplicationCheck {
+    let result = match check.result.as_str() {
+        "up" => CheckResult::Up,
+        "pending" => CheckResult::Pending,
+        "down" => CheckResult::Down,
+        "maintenance" => CheckResult::Maintenance,
+        _ => CheckResult::Unspecified,
+    };
+    ApplicationCheck {
+        result: result.into(),
+        latency_ms: check.latency_ms.and_then(|ms| u32::try_from(ms).ok()),
+        status_code: check.status_code.and_then(|code| u32::try_from(code).ok()),
+        message: check.message,
+        checked_at: Some(to_timestamp(check.checked_at)),
     }
 }
 

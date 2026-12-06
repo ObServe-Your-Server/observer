@@ -1,6 +1,10 @@
+use crate::config::applications_config::{Application, ApplicationsConfig};
 use crate::grpc::v1::metrics::ContainerRuntimeRequest;
 use crate::grpc::v1::metrics::container_runtime_request::MessageType;
 use crate::grpc::v1::metrics::container_runtime_response;
+use crate::grpc::v1::metrics::{
+    ApplicationCheck, ApplicationRequest, ApplicationResponse, ApplicationStatus, CheckResult,
+};
 use crate::grpc::v1::metrics_mapping;
 use crate::grpc::v1::metrics_request::RequestedMetric;
 use crate::grpc::v1::metrics_response::ReturnedMetric;
@@ -11,11 +15,15 @@ use crate::grpc::v1::statistics::{
 };
 use crate::grpc::v1::{FullRequest, MetricsRequest, MetricsResponse, TimeQuery, TimeRange};
 use crate::storage_engine::storage_engine::StorageEngine;
-use chrono::{DateTime, TimeZone, Utc};
+use chrono::{DateTime, Duration, TimeZone, Utc};
 use std::sync::Arc;
+
+const DEFAULT_APPLICATION_HISTORY_COUNT: u32 = 15;
+const DEFAULT_AVAILABILITY_WINDOW_SECS: i64 = 24 * 60 * 60;
 
 pub async fn build_metrics_response(
     storage_engine: Arc<StorageEngine>,
+    applications_config: Option<Arc<ApplicationsConfig>>,
     request: MetricsRequest,
 ) -> MetricsResponse {
     let request_id = request.request_id.clone();
@@ -60,6 +68,9 @@ pub async fn build_metrics_response(
         RequestedMetric::RecapRequest(r) => build_recap_response(storage_engine, r).await,
         RequestedMetric::FullRequest(r) => {
             build_full_response(storage_engine, range_of(&r.time_query)).await
+        }
+        RequestedMetric::ApplicationRequest(r) => {
+            build_application_response(storage_engine, applications_config, r).await
         }
     };
 
@@ -251,6 +262,9 @@ async fn build_full_response(
             Some(ReturnedMetric::FullResponse(_)) => {
                 log::warn!("nested full response in full metrics, ignoring")
             }
+            Some(ReturnedMetric::ApplicationResponse(_)) => {
+                log::warn!("application response in full metrics, ignoring")
+            }
             None => {}
         }
     }
@@ -389,6 +403,119 @@ async fn build_system_response(
     Some(ReturnedMetric::SystemResponse(
         crate::grpc::v1::metrics::SystemResponse { items },
     ))
+}
+
+//built from the config rather than the db, so an application without any check yet still
+//shows up as unknown and removed applications disappear
+async fn build_application_response(
+    storage_engine: Arc<StorageEngine>,
+    applications_config: Option<Arc<ApplicationsConfig>>,
+    request: ApplicationRequest,
+) -> Option<ReturnedMetric> {
+    let Some(applications_config) = applications_config else {
+        return Some(ReturnedMetric::ApplicationResponse(
+            ApplicationResponse::default(),
+        ));
+    };
+
+    let history_count = match request.history_count {
+        0 => DEFAULT_APPLICATION_HISTORY_COUNT,
+        n => n,
+    };
+    let window_secs = match request.availability_window_secs {
+        n if n > 0 => n,
+        _ => DEFAULT_AVAILABILITY_WINDOW_SECS,
+    };
+    let end = Utc::now();
+    let start = end - Duration::seconds(window_secs);
+
+    let items = futures::future::join_all(applications_config.applications().iter().map(
+        |application| {
+            build_application(
+                &storage_engine,
+                application,
+                application.interval_secs(applications_config.defaults()),
+                history_count,
+                start,
+                end,
+            )
+        },
+    ))
+    .await;
+
+    Some(ReturnedMetric::ApplicationResponse(ApplicationResponse {
+        items,
+    }))
+}
+
+async fn build_application(
+    storage_engine: &StorageEngine,
+    application: &Application,
+    interval_secs: u32,
+    history_count: u32,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+) -> crate::grpc::v1::metrics::Application {
+    let (checks, availability) = tokio::join!(
+        storage_engine.get_application_checks_latest(&application.slug, history_count as u64),
+        storage_engine.application_availability_percent(&application.slug, start, end),
+    );
+
+    let checks: Vec<ApplicationCheck> = match checks {
+        Ok(rows) => rows
+            .into_iter()
+            .map(metrics_mapping::application_check)
+            .collect(),
+        Err(e) => {
+            log::error!(
+                "failed to load checks of application {}: {e}",
+                application.slug
+            );
+            Vec::new()
+        }
+    };
+    let availability_percent = availability.unwrap_or_else(|e| {
+        log::error!(
+            "failed to compute availability of application {}: {e}",
+            application.slug
+        );
+        None
+    });
+
+    let next_check_at = checks
+        .last()
+        .and_then(|check| check.checked_at)
+        .map(|checked_at| prost_types::Timestamp {
+            seconds: checked_at.seconds + interval_secs as i64,
+            nanos: checked_at.nanos,
+        });
+
+    crate::grpc::v1::metrics::Application {
+        slug: application.slug.clone(),
+        name: application.name.clone(),
+        target: application.target(),
+        interval_secs,
+        availability_percent,
+        status: application_status(&checks).into(),
+        under_maintenance: false,
+        checks,
+        next_check_at,
+    }
+}
+
+fn application_status(checks: &[ApplicationCheck]) -> ApplicationStatus {
+    let newest = checks
+        .iter()
+        .rev()
+        .map(|check| check.result())
+        .find(|result| *result != CheckResult::Maintenance);
+    match newest {
+        Some(CheckResult::Up | CheckResult::Pending) => ApplicationStatus::Online,
+        Some(CheckResult::Down) => ApplicationStatus::Offline,
+        Some(CheckResult::Maintenance | CheckResult::Unspecified) | None => {
+            ApplicationStatus::Unknown
+        }
+    }
 }
 
 async fn build_speedtest_response(
@@ -546,4 +673,149 @@ async fn build_cpu_response(
     Some(ReturnedMetric::CpuResponse(
         crate::grpc::v1::metrics::CpuResponse { items },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::applications_config::{
+        ApplicationCheck as CheckConfig, ApplicationDefaults,
+    };
+    use crate::jobs::application_check_job::{
+        ApplicationCheckStorageEngine, CheckResult as StoredResult,
+    };
+    use open_eye::collector::uptime::collector::CheckOutcome;
+    use tempfile::TempDir;
+
+    fn check(result: CheckResult) -> ApplicationCheck {
+        ApplicationCheck {
+            result: result.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn application_status_follows_newest_non_maintenance_check() {
+        use CheckResult::*;
+        let cases = [
+            (vec![], ApplicationStatus::Unknown),
+            (vec![Down, Up], ApplicationStatus::Online),
+            (vec![Up, Down], ApplicationStatus::Offline),
+            (vec![Up, Pending], ApplicationStatus::Online),
+            (
+                vec![Down, Maintenance, Maintenance],
+                ApplicationStatus::Offline,
+            ),
+            (vec![Maintenance], ApplicationStatus::Unknown),
+        ];
+        for (results, expected) in cases {
+            let checks: Vec<_> = results.iter().copied().map(check).collect();
+            assert_eq!(application_status(&checks), expected, "{results:?}");
+        }
+    }
+
+    fn app(slug: &str, interval_secs: Option<u32>) -> Application {
+        Application {
+            name: slug.to_uppercase(),
+            slug: slug.to_string(),
+            check: CheckConfig::Tcp {
+                host: "db.local".to_string(),
+                port: 5432,
+            },
+            interval_secs,
+            timeout_secs: None,
+            retries: None,
+            notify: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn application_response_lists_every_configured_application() {
+        let dir = TempDir::new().unwrap();
+        let engine = Arc::new(
+            StorageEngine::new(format!(
+                "sqlite://{}?mode=rwc",
+                dir.path().join("test.db").display()
+            ))
+            .connect_to_db_and_migrate()
+            .await
+            .unwrap(),
+        );
+        let checked_at = Utc::now() - Duration::seconds(10);
+        engine
+            .save_application_check(
+                "web",
+                StoredResult::Down,
+                &CheckOutcome {
+                    up: false,
+                    latency_ms: Some(12),
+                    status_code: Some(502),
+                    message: "bad gateway".to_string(),
+                    checked_at,
+                },
+            )
+            .await
+            .unwrap();
+        let config = Arc::new(ApplicationsConfig {
+            defaults: ApplicationDefaults {
+                interval_secs: 30,
+                timeout_secs: 10,
+                retries: 0,
+                notify: true,
+            },
+            applications: vec![app("web", Some(60)), app("new", None)],
+        });
+
+        let Some(ReturnedMetric::ApplicationResponse(response)) =
+            build_application_response(engine.clone(), Some(config), ApplicationRequest::default())
+                .await
+        else {
+            panic!("expected an application response");
+        };
+
+        let [web, new] = response.items.as_slice() else {
+            panic!("expected two applications, got {:?}", response.items);
+        };
+        assert_eq!(web.status(), ApplicationStatus::Offline);
+        assert_eq!(web.target, "db.local:5432");
+        assert_eq!(web.interval_secs, 60);
+        assert_eq!(web.availability_percent, Some(0.0));
+        assert_eq!(web.checks.len(), 1);
+        assert_eq!(web.checks[0].status_code, Some(502));
+        assert_eq!(
+            web.next_check_at.unwrap().seconds,
+            checked_at.timestamp() + 60
+        );
+
+        assert_eq!(new.status(), ApplicationStatus::Unknown);
+        assert_eq!(new.interval_secs, 30);
+        assert_eq!(new.availability_percent, None);
+        assert!(new.checks.is_empty());
+        assert!(new.next_check_at.is_none());
+
+        engine.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn application_response_is_empty_without_config() {
+        let dir = TempDir::new().unwrap();
+        let engine = Arc::new(
+            StorageEngine::new(format!(
+                "sqlite://{}?mode=rwc",
+                dir.path().join("test.db").display()
+            ))
+            .connect_to_db_and_migrate()
+            .await
+            .unwrap(),
+        );
+
+        let response =
+            build_application_response(engine.clone(), None, ApplicationRequest::default()).await;
+
+        assert!(matches!(
+            response,
+            Some(ReturnedMetric::ApplicationResponse(r)) if r.items.is_empty()
+        ));
+        engine.close().await.unwrap();
+    }
 }
