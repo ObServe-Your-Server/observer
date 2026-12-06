@@ -29,6 +29,8 @@ target
 !.env.example
 observer.toml
 !observer.toml.example
+applications.toml
+!applications.toml.example
 .idea
 
 # gpu-test Python project artifacts
