@@ -932,6 +932,17 @@ impl DataCleanupStorageEngine for StorageEngine {
         Ok(())
     }
 
+    async fn remove_application_checks_older_than(
+        &self,
+        cutoff_time: DateTime<Utc>,
+    ) -> Result<u64> {
+        let res = application_checks::Entity::delete_many()
+            .filter(application_checks::Column::CheckedAt.lt(cutoff_time))
+            .exec(self.db()?)
+            .await?;
+        Ok(res.rows_affected)
+    }
+
     async fn thin_out_cpu_stats(
         &self,
         thin_out_before: DateTime<Utc>,
@@ -1461,6 +1472,20 @@ mod tests {
             .save_application_check("web", CheckResult::Pending, &outcome)
             .await
             .unwrap();
+        let expired = CheckOutcome {
+            checked_at: outcome.checked_at - chrono::Duration::days(31),
+            ..outcome.clone()
+        };
+        engine
+            .save_application_check("web", CheckResult::Down, &expired)
+            .await
+            .unwrap();
+
+        let deleted = engine
+            .remove_application_checks_older_than(outcome.checked_at - chrono::Duration::days(30))
+            .await
+            .unwrap();
+        assert_eq!(deleted, 1);
 
         let rows = application_checks::Entity::find()
             .all(engine.db_for_tests().unwrap())

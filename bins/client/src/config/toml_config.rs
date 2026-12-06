@@ -39,6 +39,11 @@ impl TomlConfig {
                 "The keeping every Xth entry needs to be bigger than 0"
             ));
         }
+        if storage_config.application_checks_retention_days == Some(0) {
+            return Err(anyhow!(
+                "application_checks_retention_days needs to be bigger than 0"
+            ));
+        }
         Ok(())
     }
 }

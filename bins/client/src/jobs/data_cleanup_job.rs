@@ -5,9 +5,13 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use std::sync::Arc;
 
+const DEFAULT_APPLICATION_CHECKS_RETENTION_DAYS: u16 = 30;
+
 #[async_trait]
 pub trait DataCleanupStorageEngine: Send + Sync {
     async fn remove_all_older_than(&self, cutoff_time: DateTime<Utc>) -> Result<()>;
+    async fn remove_application_checks_older_than(&self, cutoff_time: DateTime<Utc>)
+    -> Result<u64>;
     // the thin out functions delete every entry older than thin_out_before, except every
     // entry whose id is a multiple of keep_every_x. Rows keep their id forever, so running
     // it again never deletes entries which were kept before
@@ -132,6 +136,17 @@ impl JobTrait for DataCleanupJob {
             .thin_out_speedtest_stats(thin_out_before, keep_every_x)
             .await?;
 
+        let application_checks_retention = Duration::days(
+            self.storage_config
+                .application_checks_retention_days
+                .unwrap_or(DEFAULT_APPLICATION_CHECKS_RETENTION_DAYS)
+                .into(),
+        );
+        tokio::time::sleep(core::time::Duration::from_millis(250)).await;
+        self.storage_engine
+            .remove_application_checks_older_than(now - application_checks_retention)
+            .await?;
+
         Ok(())
     }
 }
@@ -145,6 +160,7 @@ mod tests {
     #[derive(Default)]
     struct MockStorageEngine {
         cutoff_time: Mutex<Option<DateTime<Utc>>>,
+        application_checks_cutoff_time: Mutex<Option<DateTime<Utc>>>,
         thin_outs: Mutex<Vec<(&'static str, DateTime<Utc>, u16)>>,
     }
 
@@ -168,6 +184,14 @@ mod tests {
         async fn remove_all_older_than(&self, cutoff_time: DateTime<Utc>) -> Result<()> {
             *self.cutoff_time.lock().unwrap() = Some(cutoff_time);
             Ok(())
+        }
+
+        async fn remove_application_checks_older_than(
+            &self,
+            cutoff_time: DateTime<Utc>,
+        ) -> Result<u64> {
+            *self.application_checks_cutoff_time.lock().unwrap() = Some(cutoff_time);
+            Ok(0)
         }
 
         async fn thin_out_cpu_stats(
@@ -245,6 +269,7 @@ mod tests {
                 metrics_retention_hours_full_resolution: 24,
                 metrics_retention_hours_reduced_resolution: 168,
                 keep_every_x_metrics: 3,
+                application_checks_retention_days: Some(7),
             },
         );
 
@@ -277,5 +302,14 @@ mod tests {
             assert_eq!(*thin_out_before, cutoff_time + Duration::hours(168));
             assert_eq!(*keep_every_x, 3);
         }
+
+        // application checks have their own retention in days
+        let application_checks_cutoff = storage_engine
+            .application_checks_cutoff_time
+            .lock()
+            .unwrap()
+            .unwrap();
+        assert!(application_checks_cutoff >= before_run - Duration::days(7));
+        assert!(application_checks_cutoff <= after_run - Duration::days(7));
     }
 }
