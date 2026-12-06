@@ -1,5 +1,7 @@
 use anyhow::{Ok, Result, anyhow};
 use getset::Getters;
+use open_eye::collector::uptime::collector::HttpProbe;
+use reqwest::{Method, Url};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
@@ -42,8 +44,8 @@ pub struct Application {
 pub enum ApplicationCheck {
     Http {
         url: String,
-        method: Option<String>,
-        accepted_status_codes: Option<Vec<String>>,
+        method: Option<HttpMethod>,
+        accepted_status_codes: Option<Vec<StatusCodeRange>>,
         keyword: Option<String>,
         #[serde(default)]
         invert_keyword: bool,
@@ -55,6 +57,109 @@ pub enum ApplicationCheck {
         host: String,
         port: u16,
     },
+}
+
+const MIN_INTERVAL_SECS: u32 = 20;
+const DEFAULT_MAX_REDIRECTS: u32 = 10;
+const DEFAULT_ACCEPTED_STATUS_CODES: (u16, u16) = (200, 299);
+
+/// An inclusive status code range, written as "200-299" or "404" in the config.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct StatusCodeRange(pub u16, pub u16);
+
+impl TryFrom<String> for StatusCodeRange {
+    type Error = anyhow::Error;
+
+    fn try_from(code: String) -> Result<Self> {
+        let parse = |s: &str| {
+            s.trim()
+                .parse::<u16>()
+                .ok()
+                .filter(|c| (100..=599).contains(c))
+                .ok_or_else(|| anyhow!("invalid status code '{code}'"))
+        };
+
+        let (start, end) = match code.split_once('-') {
+            Some((start, end)) => (parse(start)?, parse(end)?),
+            None => {
+                let c = parse(&code)?;
+                (c, c)
+            }
+        };
+        if start > end {
+            return Err(anyhow!("status code range '{code}' is reversed"));
+        }
+        Ok(StatusCodeRange(start, end))
+    }
+}
+
+impl From<StatusCodeRange> for String {
+    fn from(StatusCodeRange(start, end): StatusCodeRange) -> Self {
+        if start == end {
+            start.to_string()
+        } else {
+            format!("{start}-{end}")
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct HttpMethod(pub Method);
+
+impl TryFrom<String> for HttpMethod {
+    type Error = anyhow::Error;
+
+    fn try_from(method: String) -> Result<Self> {
+        let parsed = match method.to_ascii_uppercase().as_str() {
+            "GET" => Method::GET,
+            "HEAD" => Method::HEAD,
+            "POST" => Method::POST,
+            "PUT" => Method::PUT,
+            "PATCH" => Method::PATCH,
+            "DELETE" => Method::DELETE,
+            "OPTIONS" => Method::OPTIONS,
+            _ => return Err(anyhow!("unsupported HTTP method '{method}'")),
+        };
+        Ok(HttpMethod(parsed))
+    }
+}
+
+impl From<HttpMethod> for String {
+    fn from(method: HttpMethod) -> Self {
+        method.0.to_string()
+    }
+}
+
+impl ApplicationCheck {
+    pub fn http_probe(&self) -> Option<HttpProbe> {
+        let ApplicationCheck::Http {
+            url,
+            method,
+            accepted_status_codes,
+            keyword,
+            invert_keyword,
+            ignore_tls_errors,
+            max_redirects,
+        } = self
+        else {
+            return None;
+        };
+
+        Some(HttpProbe {
+            url: url.clone(),
+            method: method.as_ref().map_or(Method::GET, |m| m.0.clone()),
+            accepted_status_codes: match accepted_status_codes {
+                Some(ranges) => ranges.iter().map(|r| (r.0, r.1)).collect(),
+                None => vec![DEFAULT_ACCEPTED_STATUS_CODES],
+            },
+            keyword: keyword.clone(),
+            invert_keyword: *invert_keyword,
+            ignore_tls_errors: *ignore_tls_errors,
+            max_redirects: max_redirects.unwrap_or(DEFAULT_MAX_REDIRECTS),
+        })
+    }
 }
 
 impl ApplicationsConfig {
@@ -71,9 +176,7 @@ impl ApplicationsConfig {
 
         let mut slugs = HashSet::new();
         for app in &applications_config.applications {
-            if app.slug.trim().is_empty() {
-                return Err(anyhow!("Application '{}' needs a non-empty slug", app.name));
-            }
+            Self::validate_slug(&app.slug, &app.name)?;
             if !slugs.insert(app.slug.as_str()) {
                 return Err(anyhow!("Duplicate application slug '{}'", app.slug));
             }
@@ -84,14 +187,8 @@ impl ApplicationsConfig {
                 &app.slug,
             )?;
 
-            if let ApplicationCheck::Http {
-                accepted_status_codes: Some(codes),
-                ..
-            } = &app.check
-            {
-                for code in codes {
-                    Self::validate_status_code_range(code, &app.slug)?;
-                }
+            if let ApplicationCheck::Http { url, .. } = &app.check {
+                Self::validate_http_url(url, &app.slug)?;
             }
         }
 
@@ -99,9 +196,9 @@ impl ApplicationsConfig {
     }
 
     fn validate_timing(interval_secs: u32, timeout_secs: u32, context: &str) -> Result<()> {
-        if interval_secs == 0 {
+        if interval_secs < MIN_INTERVAL_SECS {
             return Err(anyhow!(
-                "[{context}] interval_secs needs to be bigger than 0"
+                "[{context}] interval_secs ({interval_secs}) needs to be at least {MIN_INTERVAL_SECS}"
             ));
         }
         if timeout_secs >= interval_secs {
@@ -112,26 +209,25 @@ impl ApplicationsConfig {
         Ok(())
     }
 
-    fn validate_status_code_range(code: &str, context: &str) -> Result<()> {
-        let parse = |s: &str| {
-            s.trim()
-                .parse::<u16>()
-                .ok()
-                .filter(|c| (100..=599).contains(c))
-                .ok_or_else(|| anyhow!("[{context}] invalid status code '{code}'"))
-        };
+    // The slug ends up in watch-tower URLs, so keep it URL-safe.
+    fn validate_slug(slug: &str, name: &str) -> Result<()> {
+        if slug.is_empty()
+            || !slug
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(anyhow!(
+                "Application '{name}' needs a non-empty slug of [a-z0-9-], got '{slug}'"
+            ));
+        }
+        Ok(())
+    }
 
-        match code.split_once('-') {
-            Some((start, end)) => {
-                if parse(start)? > parse(end)? {
-                    return Err(anyhow!(
-                        "[{context}] status code range '{code}' is reversed"
-                    ));
-                }
-            }
-            None => {
-                parse(code)?;
-            }
+    fn validate_http_url(url: &str, context: &str) -> Result<()> {
+        let parsed =
+            Url::parse(url).map_err(|e| anyhow!("[{context}] invalid url '{url}': {e}"))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(anyhow!("[{context}] url '{url}' needs to be http or https"));
         }
         Ok(())
     }
@@ -141,6 +237,21 @@ impl ApplicationsConfig {
 mod tests {
     use crate::config::applications_config::{ApplicationCheck, ApplicationsConfig};
     use std::path::PathBuf;
+
+    const DEFAULTS: &str =
+        "[defaults]\ninterval_secs = 30\ntimeout_secs = 10\nretries = 0\nnotify = true\n";
+
+    fn parse(apps: &str) -> anyhow::Result<ApplicationsConfig> {
+        let config = toml::from_str::<ApplicationsConfig>(&format!("{DEFAULTS}{apps}"))?;
+        ApplicationsConfig::validate_config(&config)?;
+        Ok(config)
+    }
+
+    fn http_app(extra: &str) -> String {
+        format!(
+            "[[application]]\nname = \"a\"\nslug = \"a\"\ntype = \"http\"\nurl = \"https://example.com\"\n{extra}"
+        )
+    }
 
     #[test]
     fn load_example_config() {
@@ -157,5 +268,39 @@ mod tests {
             config.applications()[1].check,
             ApplicationCheck::Tcp { port: 5432, .. }
         ));
+    }
+
+    #[test]
+    fn http_probe_applies_defaults_and_parses_ranges() {
+        let config = parse(&http_app(
+            "accepted_status_codes = [\"200-299\", \"404\"]\n",
+        ))
+        .unwrap();
+        let probe = config.applications()[0].check.http_probe().unwrap();
+        assert_eq!(probe.accepted_status_codes, vec![(200, 299), (404, 404)]);
+        assert_eq!(probe.method, reqwest::Method::GET);
+        assert_eq!(probe.max_redirects, 10);
+
+        let config = parse(&http_app("method = \"head\"\n")).unwrap();
+        let probe = config.applications()[0].check.http_probe().unwrap();
+        assert_eq!(probe.accepted_status_codes, vec![(200, 299)]);
+        assert_eq!(probe.method, reqwest::Method::HEAD);
+    }
+
+    #[test]
+    fn rejects_invalid_config() {
+        let cases = [
+            http_app("accepted_status_codes = [\"299-200\"]\n"),
+            http_app("accepted_status_codes = [\"999\"]\n"),
+            http_app("method = \"FOO\"\n"),
+            http_app("interval_secs = 1\ntimeout_secs = 0\n"),
+            http_app("").replace("https://example.com", "ftp://example.com"),
+            http_app("").replace("https://example.com", "not a url"),
+            http_app("").replace("slug = \"a\"", "slug = \"My App\""),
+            http_app("").replace("slug = \"a\"", "slug = \"\""),
+        ];
+        for case in cases {
+            assert!(parse(&case).is_err(), "accepted invalid config:\n{case}");
+        }
     }
 }
