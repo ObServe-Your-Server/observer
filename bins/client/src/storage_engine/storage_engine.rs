@@ -360,6 +360,46 @@ impl StorageEngine {
         Ok(rows)
     }
 
+    ///the newest last_n checks of one application, oldest first.
+    pub async fn get_application_checks_latest(
+        &self,
+        slug: &str,
+        last_n: u64,
+    ) -> Result<Vec<application_checks::Model>> {
+        let db = self.db()?;
+        let mut rows = application_checks::Entity::find()
+            .filter(application_checks::Column::Slug.eq(slug))
+            .order_by_desc(application_checks::Column::CheckedAt)
+            .limit(last_n)
+            .all(db)
+            .await?;
+        rows.reverse();
+        Ok(rows)
+    }
+    
+    pub async fn application_availability_percent(
+        &self,
+        slug: &str,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> Result<Option<f64>> {
+        let db = self.db()?;
+        let in_window = || {
+            application_checks::Entity::find()
+                .filter(application_checks::Column::Slug.eq(slug))
+                .filter(application_checks::Column::CheckedAt.between(start, end))
+        };
+        let total = in_window().count(db).await?;
+        if total == 0 {
+            return Ok(None);
+        }
+        let down = in_window()
+            .filter(application_checks::Column::Result.eq(CheckResult::Down.as_str()))
+            .count(db)
+            .await?;
+        Ok(Some((total - down) as f64 / total as f64 * 100.0))
+    }
+
     pub async fn get_speedtest_stats_latest(
         &self,
         last_n: u64,
@@ -1497,6 +1537,101 @@ mod tests {
         assert_eq!(rows[0].latency_ms, Some(42));
         assert_eq!(rows[0].status_code, Some(502));
         assert_eq!(rows[0].message, outcome.message);
+
+        engine.close().await.unwrap();
+    }
+
+    async fn save_check(
+        engine: &StorageEngine,
+        slug: &str,
+        result: CheckResult,
+        checked_at: DateTime<Utc>,
+    ) {
+        let outcome = CheckOutcome {
+            up: result == CheckResult::Up,
+            latency_ms: None,
+            status_code: None,
+            message: String::new(),
+            checked_at,
+        };
+        engine
+            .save_application_check(slug, result, &outcome)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn get_application_checks_latest_test() {
+        let engine = tmp_storage_engine_for_test().await;
+        let now = Utc::now();
+        for minutes_ago in [4, 3, 2, 1] {
+            save_check(
+                &engine,
+                "web",
+                CheckResult::Up,
+                now - chrono::Duration::minutes(minutes_ago),
+            )
+            .await;
+        }
+        save_check(&engine, "other", CheckResult::Down, now).await;
+
+        let rows = engine
+            .get_application_checks_latest("web", 3)
+            .await
+            .unwrap();
+
+        let times: Vec<_> = rows.iter().map(|r| r.checked_at.to_utc()).collect();
+        assert_eq!(
+            times,
+            vec![
+                now - chrono::Duration::minutes(3),
+                now - chrono::Duration::minutes(2),
+                now - chrono::Duration::minutes(1),
+            ]
+        );
+        assert!(rows.iter().all(|r| r.slug == "web"));
+
+        engine.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn application_availability_percent_test() {
+        let engine = tmp_storage_engine_for_test().await;
+        let now = Utc::now();
+        let start = now - chrono::Duration::hours(1);
+
+        assert_eq!(
+            engine
+                .application_availability_percent("web", start, now)
+                .await
+                .unwrap(),
+            None
+        );
+
+        // pending counts as available, the check outside the window is ignored
+        for result in [
+            CheckResult::Up,
+            CheckResult::Up,
+            CheckResult::Pending,
+            CheckResult::Down,
+        ] {
+            save_check(&engine, "web", result, now - chrono::Duration::minutes(5)).await;
+        }
+        save_check(
+            &engine,
+            "web",
+            CheckResult::Down,
+            now - chrono::Duration::hours(2),
+        )
+        .await;
+
+        assert_eq!(
+            engine
+                .application_availability_percent("web", start, now)
+                .await
+                .unwrap(),
+            Some(75.0)
+        );
 
         engine.close().await.unwrap();
     }
