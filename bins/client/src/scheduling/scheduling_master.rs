@@ -1,5 +1,6 @@
 use crate::config::app_config::AppConfig;
 use crate::grpc::v1::metrics_tunnel::MetricsTunnel;
+use crate::jobs::application_check_job::ApplicationCheckJob;
 use crate::jobs::base_metric_collection_job::BaseMetricCollectionJob;
 use crate::jobs::container_stats_collection_job::ContainerStatsCollectionJob;
 use crate::jobs::data_cleanup_job::DataCleanupJob;
@@ -91,6 +92,29 @@ impl SchedulingMaster {
             );
 
             scheduler.add_job(container_stats_collection_job);
+        }
+
+        if let Some(applications_config) = config.applications_config() {
+            let defaults = applications_config.defaults();
+            for application in applications_config.applications() {
+                let interval_secs = application.interval_secs.unwrap_or(defaults.interval_secs);
+                let application_check_job = Job::new(
+                    format!("Application [{}]", application.slug),
+                    Box::new(ApplicationCheckJob::new(
+                        application.clone(),
+                        defaults,
+                        storage_engine.clone(),
+                        notification_manager.clone(),
+                    )),
+                    Duration::seconds(interval_secs as i64),
+                    15,
+                );
+                scheduler.add_job(application_check_job);
+            }
+            log::info!(
+                "Monitoring {} application(s)",
+                applications_config.applications().len()
+            );
         }
 
         // -------------- start the jobs --------------

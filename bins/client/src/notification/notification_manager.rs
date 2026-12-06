@@ -160,6 +160,7 @@ impl NotificationManager {
             Reporter::Memory => self.notification_config.memory_notify_after.unwrap_or(1) as u32,
             Reporter::Disk => self.notification_config.disk_notify_after.unwrap_or(1) as u32,
             Reporter::ContainerSocket => todo!(),
+            Reporter::Application => 0,
         }
     }
 

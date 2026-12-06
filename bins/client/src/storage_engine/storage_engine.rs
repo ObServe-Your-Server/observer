@@ -1,10 +1,11 @@
 use crate::entities::{
-    container_runtime_stats, container_stats, cpu_core_stats, cpu_stats, error, memory_stats,
-    network_stats, partition_entry, partition_stats, process_stats, processes_stats,
+    application_checks, container_runtime_stats, container_stats, cpu_core_stats, cpu_stats, error,
+    memory_stats, network_stats, partition_entry, partition_stats, process_stats, processes_stats,
     speedtest_stats, system_stats, tunnel_access_log,
 };
 use crate::error_handling::error::Error;
 use crate::error_handling::error_store::ErrorStoreStorageEngine;
+use crate::jobs::application_check_job::{ApplicationCheckStorageEngine, CheckResult};
 use crate::jobs::base_metric_collection_job::BaseMetricCollectionStorageEngine;
 use crate::jobs::base_metric_collection_job::BaseMetrics;
 use crate::jobs::container_stats_collection_job::ContainerStatsCollectionStorageEngine;
@@ -17,6 +18,7 @@ use futures::TryStreamExt;
 use migration::{Migrator, MigratorTrait};
 use open_eye::collector::container_runtime::collector::ContainerRuntimeStats;
 use open_eye::collector::speedtest::collector::SpeedtestResult;
+use open_eye::collector::uptime::collector::CheckOutcome;
 use sea_orm::ActiveModelTrait;
 use sea_orm::prelude::DateTimeWithTimeZone;
 use sea_orm::sea_query::{Expr, ExprTrait};
@@ -701,6 +703,31 @@ impl SpeedtestStatsCollectionStorageEngine for StorageEngine {
         };
 
         speedtest_stats::Entity::insert(model).exec(db).await?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl ApplicationCheckStorageEngine for StorageEngine {
+    async fn save_application_check(
+        &self,
+        slug: &str,
+        result: CheckResult,
+        outcome: &CheckOutcome,
+    ) -> Result<()> {
+        let db = self.db()?;
+        let model = application_checks::ActiveModel {
+            slug: Set(slug.to_string()),
+            result: Set(result.as_str().to_string()),
+            latency_ms: Set(outcome
+                .latency_ms
+                .map(|ms| i32::try_from(ms).unwrap_or(i32::MAX))),
+            status_code: Set(outcome.status_code.map(i32::from)),
+            message: Set(outcome.message.clone()),
+            checked_at: Set(outcome.checked_at.into()),
+            ..Default::default()
+        };
+        application_checks::Entity::insert(model).exec(db).await?;
         Ok(())
     }
 }
@@ -1419,6 +1446,36 @@ mod tests {
 
         engine.close().await.unwrap();
     }
+    #[tokio::test]
+    async fn save_application_check_test() {
+        let engine = tmp_storage_engine_for_test().await;
+        let outcome = CheckOutcome {
+            up: false,
+            latency_ms: Some(42),
+            status_code: Some(502),
+            message: "HTTP status code 502 not accepted".to_string(),
+            checked_at: Utc::now(),
+        };
+
+        engine
+            .save_application_check("web", CheckResult::Pending, &outcome)
+            .await
+            .unwrap();
+
+        let rows = application_checks::Entity::find()
+            .all(engine.db_for_tests().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].slug, "web");
+        assert_eq!(rows[0].result, "pending");
+        assert_eq!(rows[0].latency_ms, Some(42));
+        assert_eq!(rows[0].status_code, Some(502));
+        assert_eq!(rows[0].message, outcome.message);
+
+        engine.close().await.unwrap();
+    }
+
     async fn insert_cpu_stats(engine: &StorageEngine, collected_at: DateTime<Utc>) -> i64 {
         cpu_stats::ActiveModel {
             cpu_name: Set("test-cpu".to_string()),

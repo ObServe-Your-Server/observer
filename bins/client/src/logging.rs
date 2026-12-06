@@ -7,6 +7,7 @@ pub enum LogTarget {
     CommandPolling,
     DockerSystem,
     HostSystemHealth,
+    ApplicationMonitoring,
 }
 
 impl LogTarget {
@@ -17,6 +18,7 @@ impl LogTarget {
             LogTarget::CommandPolling => "command_polling",
             LogTarget::DockerSystem => "docker_system",
             LogTarget::HostSystemHealth => "host_system_health",
+            LogTarget::ApplicationMonitoring => "application_monitoring",
         }
     }
 }

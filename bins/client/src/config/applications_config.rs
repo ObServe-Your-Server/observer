@@ -11,10 +11,10 @@ use std::path::PathBuf;
 #[serde(rename_all = "snake_case")]
 pub struct ApplicationsConfig {
     #[getset(get = "pub")]
-    defaults: ApplicationDefaults,
+    pub defaults: ApplicationDefaults,
     #[serde(rename = "application", default)]
     #[getset(get = "pub")]
-    applications: Vec<Application>,
+    pub applications: Vec<Application>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

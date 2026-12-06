@@ -5,4 +5,5 @@ pub enum Reporter {
     Memory,
     Disk,
     ContainerSocket,
+    Application,
 }
