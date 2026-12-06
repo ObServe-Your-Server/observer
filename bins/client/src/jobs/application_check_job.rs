@@ -121,13 +121,6 @@ impl ApplicationCheckJob {
         }
     }
 
-    fn target(&self) -> String {
-        match &self.application.check {
-            ApplicationCheck::Http { url, .. } => url.clone(),
-            ApplicationCheck::Tcp { host, port } => format!("{host}:{port}"),
-        }
-    }
-
     async fn probe(&self) -> CheckOutcome {
         match &self.application.check {
             ApplicationCheck::Tcp { host, port } => check_tcp(host, *port, self.timeout).await,
@@ -185,7 +178,7 @@ impl ApplicationCheckJob {
         match alert {
             Alert::Down => ApplicationNotification {
                 title: format!("{name} DOWN"),
-                body: format!("{}: {}", self.target(), outcome.message),
+                body: format!("{}: {}", self.application.target(), outcome.message),
             },
             Alert::Recovered { down_since } => {
                 let secs = (outcome.checked_at - down_since).num_seconds().max(0);
@@ -193,7 +186,7 @@ impl ApplicationCheckJob {
                     title: format!("{name} UP"),
                     body: format!(
                         "{} is reachable again after {}m {}s",
-                        self.target(),
+                        self.application.target(),
                         secs / 60,
                         secs % 60
                     ),

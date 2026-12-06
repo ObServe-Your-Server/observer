@@ -132,6 +132,19 @@ impl From<HttpMethod> for String {
     }
 }
 
+impl Application {
+    pub fn target(&self) -> String {
+        match &self.check {
+            ApplicationCheck::Http { url, .. } => url.clone(),
+            ApplicationCheck::Tcp { host, port } => format!("{host}:{port}"),
+        }
+    }
+
+    pub fn interval_secs(&self, defaults: &ApplicationDefaults) -> u32 {
+        self.interval_secs.unwrap_or(defaults.interval_secs)
+    }
+}
+
 impl ApplicationCheck {
     pub fn http_probe(&self) -> Option<HttpProbe> {
         let ApplicationCheck::Http {
