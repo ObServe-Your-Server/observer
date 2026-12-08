@@ -1,3 +1,4 @@
+use crate::application_monitoring::maintenance_registry::MaintenanceRegistry;
 use crate::config::applications_config::{Application, ApplicationCheck, ApplicationDefaults};
 use crate::jobs::job::JobTrait;
 use crate::logging::LogTarget;
@@ -25,6 +26,7 @@ pub enum CheckResult {
     Up,
     Pending,
     Down,
+    Maintenance,
 }
 
 impl CheckResult {
@@ -33,6 +35,7 @@ impl CheckResult {
             CheckResult::Up => "up",
             CheckResult::Pending => "pending",
             CheckResult::Down => "down",
+            CheckResult::Maintenance => "maintenance",
         }
     }
 }
@@ -89,6 +92,11 @@ impl State {
         };
         (CheckResult::Down, Some(Alert::Down))
     }
+
+    fn reset(&mut self) {
+        self.confirmed = Confirmed::Unknown;
+        self.consecutive_failures = 0;
+    }
 }
 
 pub struct ApplicationCheckJob {
@@ -99,6 +107,7 @@ pub struct ApplicationCheckJob {
     storage_engine: Arc<dyn ApplicationCheckStorageEngine>,
     notification_sender: Arc<dyn NotificationSender>,
     state: Mutex<State>,
+    maintenance: Arc<MaintenanceRegistry>,
 }
 
 impl ApplicationCheckJob {
@@ -107,6 +116,7 @@ impl ApplicationCheckJob {
         defaults: &ApplicationDefaults,
         storage_engine: Arc<dyn ApplicationCheckStorageEngine>,
         notification_sender: Arc<dyn NotificationSender>,
+        maintenance: Arc<MaintenanceRegistry>,
     ) -> ApplicationCheckJob {
         ApplicationCheckJob {
             timeout: Duration::from_secs(
@@ -118,6 +128,7 @@ impl ApplicationCheckJob {
             storage_engine,
             notification_sender,
             state: Mutex::new(State::new()),
+            maintenance,
         }
     }
 
@@ -136,11 +147,15 @@ impl ApplicationCheckJob {
     }
 
     async fn handle(&self, outcome: CheckOutcome) {
-        let (result, alert) = self
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .apply(&outcome, self.retries);
+        let (result, alert) = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.maintenance.is_active(&self.application.slug) {
+                state.reset();
+                (CheckResult::Maintenance, None)
+            } else {
+                state.apply(&outcome, self.retries)
+            }
+        };
 
         if let Err(e) = self
             .storage_engine
@@ -208,6 +223,7 @@ impl JobTrait for ApplicationCheckJob {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::application_monitoring::maintenance_registry::MaintenanceStorageEngine;
     use crate::notification::notification::Notification;
     use anyhow::anyhow;
 
@@ -253,7 +269,24 @@ mod tests {
         }
     }
 
-    fn job(
+    struct NoopMaintenanceStorage;
+
+    #[async_trait]
+    impl MaintenanceStorageEngine for NoopMaintenanceStorage {
+        async fn load_maintenance(&self) -> Result<Vec<(String, DateTime<Utc>)>> {
+            Ok(Vec::new())
+        }
+
+        async fn start_maintenance(&self, _slug: &str, _started_at: DateTime<Utc>) -> Result<()> {
+            Ok(())
+        }
+
+        async fn end_maintenance(&self, _slug: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    async fn job(
         retries: u32,
         notify: bool,
         storage: Arc<FakeStorage>,
@@ -277,7 +310,12 @@ mod tests {
             retries: 0,
             notify: true,
         };
-        ApplicationCheckJob::new(application, &defaults, storage, sender)
+        let maintenance = Arc::new(
+            MaintenanceRegistry::load(Arc::new(NoopMaintenanceStorage))
+                .await
+                .unwrap(),
+        );
+        ApplicationCheckJob::new(application, &defaults, storage, sender, maintenance)
     }
 
     fn outcome(up: bool) -> CheckOutcome {
@@ -300,7 +338,7 @@ mod tests {
     async fn retries_report_pending_before_down() {
         let storage = Arc::new(FakeStorage::default());
         let sender = Arc::new(FakeSender::default());
-        let job = job(2, true, storage.clone(), sender.clone());
+        let job = job(2, true, storage.clone(), sender.clone()).await;
 
         feed(&job, &[true, false, false, false, false]).await;
 
@@ -316,7 +354,7 @@ mod tests {
     async fn recovery_resets_retries_and_notifies_up() {
         let storage = Arc::new(FakeStorage::default());
         let sender = Arc::new(FakeSender::default());
-        let job = job(1, true, storage.clone(), sender.clone());
+        let job = job(1, true, storage.clone(), sender.clone()).await;
 
         feed(&job, &[false, false, true, false, true]).await;
 
@@ -332,7 +370,7 @@ mod tests {
     async fn first_up_is_silent() {
         let storage = Arc::new(FakeStorage::default());
         let sender = Arc::new(FakeSender::default());
-        let job = job(0, true, storage, sender.clone());
+        let job = job(0, true, storage, sender.clone()).await;
 
         feed(&job, &[true, true]).await;
 
@@ -343,7 +381,7 @@ mod tests {
     async fn notify_off_still_stores_checks() {
         let storage = Arc::new(FakeStorage::default());
         let sender = Arc::new(FakeSender::default());
-        let job = job(0, false, storage.clone(), sender.clone());
+        let job = job(0, false, storage.clone(), sender.clone()).await;
 
         feed(&job, &[false, true]).await;
 
@@ -362,7 +400,7 @@ mod tests {
             ..Default::default()
         });
         // port 1 on localhost is closed, so this is a real failing probe
-        let job = job(0, true, storage, sender);
+        let job = job(0, true, storage, sender).await;
 
         assert!(job.run().await.is_ok());
     }

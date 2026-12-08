@@ -116,6 +116,7 @@ impl SchedulingMaster {
                         defaults,
                         storage_engine.clone(),
                         notification_manager.clone(),
+                        application_monitoring.maintenance.clone(),
                     )),
                     Duration::seconds(interval_secs as i64),
                     15,

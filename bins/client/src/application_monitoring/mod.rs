@@ -10,7 +10,7 @@ use std::sync::Arc;
 ///everything application monitoring needs at runtime. Only exists when an applications.toml was loaded
 pub struct ApplicationMonitoring {
     pub config: ApplicationsConfig,
-    pub maintenance: MaintenanceRegistry,
+    pub maintenance: Arc<MaintenanceRegistry>,
 }
 
 impl ApplicationMonitoring {
@@ -20,7 +20,7 @@ impl ApplicationMonitoring {
     ) -> Result<ApplicationMonitoring> {
         Ok(ApplicationMonitoring {
             config,
-            maintenance: MaintenanceRegistry::load(storage).await?,
+            maintenance: Arc::new(MaintenanceRegistry::load(storage).await?),
         })
     }
 }
