@@ -1,7 +1,9 @@
+use crate::application_maintenance::maintenance_registry::MaintenanceStorageEngine;
 use crate::entities::{
-    application_checks, container_runtime_stats, container_stats, cpu_core_stats, cpu_stats, error,
-    memory_stats, network_stats, partition_entry, partition_stats, process_stats, processes_stats,
-    speedtest_stats, system_stats, tunnel_access_log,
+    application_checks, application_maintenance, container_runtime_stats, container_stats,
+    cpu_core_stats, cpu_stats, error, memory_stats, network_stats, partition_entry,
+    partition_stats, process_stats, processes_stats, speedtest_stats, system_stats,
+    tunnel_access_log,
 };
 use crate::error_handling::error::Error;
 use crate::error_handling::error_store::ErrorStoreStorageEngine;
@@ -768,6 +770,44 @@ impl ApplicationCheckStorageEngine for StorageEngine {
             ..Default::default()
         };
         application_checks::Entity::insert(model).exec(db).await?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl MaintenanceStorageEngine for StorageEngine {
+    async fn load_maintenance(&self) -> Result<Vec<(String, DateTime<Utc>)>> {
+        let db = self.db()?;
+        let rows = application_maintenance::Entity::find()
+            .select_only()
+            .column(application_maintenance::Column::Slug)
+            .column(application_maintenance::Column::StartedAt)
+            .into_tuple::<(String, DateTimeWithTimeZone)>()
+            .all(db)
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(slug, started_at)| (slug, started_at.into()))
+            .collect())
+    }
+    async fn start_maintenance(&self, slug: &str, started_at: DateTime<Utc>) -> Result<()> {
+        let db = self.db()?;
+        let model = application_maintenance::ActiveModel {
+            slug: Set(slug.to_string()),
+            started_at: Set(started_at.into()),
+        };
+        application_maintenance::Entity::insert(model)
+            .exec(db)
+            .await?;
+        Ok(())
+    }
+
+    async fn end_maintenance(&self, slug: &str) -> Result<()> {
+        let db = self.db()?;
+        application_maintenance::Entity::delete_many()
+            .filter(application_maintenance::Column::Slug.eq(slug))
+            .exec(db)
+            .await?;
         Ok(())
     }
 }
@@ -1590,6 +1630,26 @@ mod tests {
             ]
         );
         assert!(rows.iter().all(|r| r.slug == "web"));
+
+        engine.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn application_maintenance_test() {
+        let engine = tmp_storage_engine_for_test().await;
+        let started_at = Utc::now();
+
+        engine.start_maintenance("web", started_at).await.unwrap();
+        let rows = engine.load_maintenance().await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "web");
+        assert_eq!(rows[0].1.timestamp(), started_at.timestamp());
+
+        engine.end_maintenance("web").await.unwrap();
+        assert!(engine.load_maintenance().await.unwrap().is_empty());
+
+        // ending maintenance that is not active is not an error
+        engine.end_maintenance("web").await.unwrap();
 
         engine.close().await.unwrap();
     }

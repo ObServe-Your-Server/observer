@@ -30,6 +30,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20260813_115107_tunnel_access_log::Migration),
             Box::new(m20260813_115239_errors::Migration),
             Box::new(m20261206_150000_application_checks::Migration),
+            Box::new(m20261208_144300_application_maintenance::Migration),
         ]
     }
 }
