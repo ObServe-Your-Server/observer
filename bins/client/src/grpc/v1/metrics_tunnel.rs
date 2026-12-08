@@ -1,4 +1,4 @@
-use crate::config::applications_config::ApplicationsConfig;
+use crate::application_monitoring::ApplicationMonitoring;
 use crate::grpc::v1::metrics_tunnel_client::MetricsTunnelClient;
 use crate::grpc::v1::response_builder::build_metrics_response;
 use crate::storage_engine::storage_engine::StorageEngine;
@@ -16,7 +16,7 @@ pub struct MetricsTunnel {
     api_key: String,
     reconnect_budget: Duration,
     storage_engine: Arc<StorageEngine>,
-    applications_config: Option<Arc<ApplicationsConfig>>,
+    application_monitoring: Option<Arc<ApplicationMonitoring>>,
 }
 
 impl MetricsTunnel {
@@ -24,14 +24,14 @@ impl MetricsTunnel {
         url: impl Into<String>,
         api_key: impl Into<String>,
         storage_engine: Arc<StorageEngine>,
-        applications_config: Option<Arc<ApplicationsConfig>>,
+        application_monitoring: Option<Arc<ApplicationMonitoring>>,
     ) -> Self {
         Self {
             url: url.into(),
             api_key: api_key.into(),
             reconnect_budget: Duration::from_hours(24),
             storage_engine,
-            applications_config,
+            application_monitoring,
         }
     }
 
@@ -116,7 +116,7 @@ impl MetricsTunnel {
                 Ok(request) => {
                     let response = build_metrics_response(
                         self.storage_engine.clone(),
-                        self.applications_config.clone(),
+                        self.application_monitoring.clone(),
                         request,
                     )
                     .await;

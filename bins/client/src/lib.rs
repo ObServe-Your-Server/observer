@@ -2,7 +2,7 @@
 // without this, only main.rs can access the code and `use observer::...` won't work
 
 mod access_logging;
-mod application_maintenance;
+mod application_monitoring;
 pub mod config;
 pub mod entities;
 mod error_handling;

@@ -1,4 +1,5 @@
-use crate::config::applications_config::{Application, ApplicationsConfig};
+use crate::application_monitoring::ApplicationMonitoring;
+use crate::config::applications_config::Application;
 use crate::grpc::v1::metrics::ContainerRuntimeRequest;
 use crate::grpc::v1::metrics::container_runtime_request::MessageType;
 use crate::grpc::v1::metrics::container_runtime_response;
@@ -23,7 +24,7 @@ const DEFAULT_AVAILABILITY_WINDOW_SECS: i64 = 24 * 60 * 60;
 
 pub async fn build_metrics_response(
     storage_engine: Arc<StorageEngine>,
-    applications_config: Option<Arc<ApplicationsConfig>>,
+    application_monitoring: Option<Arc<ApplicationMonitoring>>,
     request: MetricsRequest,
 ) -> MetricsResponse {
     let request_id = request.request_id.clone();
@@ -70,7 +71,7 @@ pub async fn build_metrics_response(
             build_full_response(storage_engine, range_of(&r.time_query)).await
         }
         RequestedMetric::ApplicationRequest(r) => {
-            build_application_response(storage_engine, applications_config, r).await
+            build_application_response(storage_engine, application_monitoring, r).await
         }
     };
 
@@ -409,10 +410,10 @@ async fn build_system_response(
 //shows up as unknown and removed applications disappear
 async fn build_application_response(
     storage_engine: Arc<StorageEngine>,
-    applications_config: Option<Arc<ApplicationsConfig>>,
+    application_monitoring: Option<Arc<ApplicationMonitoring>>,
     request: ApplicationRequest,
 ) -> Option<ReturnedMetric> {
-    let Some(applications_config) = applications_config else {
+    let Some(application_monitoring) = application_monitoring else {
         return Some(ReturnedMetric::ApplicationResponse(
             ApplicationResponse::default(),
         ));
@@ -429,12 +430,12 @@ async fn build_application_response(
     let end = Utc::now();
     let start = end - Duration::seconds(window_secs);
 
-    let items = futures::future::join_all(applications_config.applications().iter().map(
+    let items = futures::future::join_all(application_monitoring.config.applications().iter().map(
         |application| {
             build_application(
                 &storage_engine,
                 application,
-                application.interval_secs(applications_config.defaults()),
+                application.interval_secs(application_monitoring.config.defaults()),
                 history_count,
                 start,
                 end,
@@ -679,7 +680,7 @@ async fn build_cpu_response(
 mod tests {
     use super::*;
     use crate::config::applications_config::{
-        ApplicationCheck as CheckConfig, ApplicationDefaults,
+        ApplicationCheck as CheckConfig, ApplicationDefaults, ApplicationsConfig,
     };
     use crate::jobs::application_check_job::{
         ApplicationCheckStorageEngine, CheckResult as StoredResult,
@@ -756,7 +757,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let config = Arc::new(ApplicationsConfig {
+        let config = ApplicationsConfig {
             defaults: ApplicationDefaults {
                 interval_secs: 30,
                 timeout_secs: 10,
@@ -764,11 +765,19 @@ mod tests {
                 notify: true,
             },
             applications: vec![app("web", Some(60)), app("new", None)],
-        });
-
-        let Some(ReturnedMetric::ApplicationResponse(response)) =
-            build_application_response(engine.clone(), Some(config), ApplicationRequest::default())
+        };
+        let monitoring = Arc::new(
+            ApplicationMonitoring::load(config, engine.clone())
                 .await
+                .unwrap(),
+        );
+
+        let Some(ReturnedMetric::ApplicationResponse(response)) = build_application_response(
+            engine.clone(),
+            Some(monitoring),
+            ApplicationRequest::default(),
+        )
+        .await
         else {
             panic!("expected an application response");
         };

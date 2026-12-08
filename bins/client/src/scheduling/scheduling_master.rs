@@ -1,3 +1,4 @@
+use crate::application_monitoring::ApplicationMonitoring;
 use crate::config::app_config::AppConfig;
 use crate::grpc::v1::metrics_tunnel::MetricsTunnel;
 use crate::jobs::application_check_job::ApplicationCheckJob;
@@ -25,6 +26,15 @@ impl SchedulingMaster {
                 .unwrap(),
         );
         log::info!("Database connected with no errors.");
+
+        let application_monitoring = match config.applications_config() {
+            Some(applications_config) => Some(Arc::new(
+                ApplicationMonitoring::load(applications_config.clone(), storage_engine.clone())
+                    .await
+                    .expect("Failed to load application maintenance state"),
+            )),
+            None => None,
+        };
 
         //let notification_handler = NotificationHandler::new(config.server.push_notification_url.to_string().clone(), config.server.api_key.clone(), machine_name.clone());
         let notification_manager = Arc::new(NotificationManager::new(
@@ -67,7 +77,7 @@ impl SchedulingMaster {
             &config.toml_config().client_config().base_server_grpc_url,
             &config.toml_config().client_config().api_key,
             storage_engine.clone(),
-            config.applications_config().clone().map(Arc::new),
+            application_monitoring.clone(),
         );
 
         // -------------- first add essential jobs --------------
@@ -95,9 +105,9 @@ impl SchedulingMaster {
             scheduler.add_job(container_stats_collection_job);
         }
 
-        if let Some(applications_config) = config.applications_config() {
-            let defaults = applications_config.defaults();
-            for application in applications_config.applications() {
+        if let Some(application_monitoring) = &application_monitoring {
+            let defaults = application_monitoring.config.defaults();
+            for application in application_monitoring.config.applications() {
                 let interval_secs = application.interval_secs(defaults);
                 let application_check_job = Job::new(
                     format!("Application [{}]", application.slug),
@@ -114,7 +124,7 @@ impl SchedulingMaster {
             }
             log::info!(
                 "Monitoring {} application(s)",
-                applications_config.applications().len()
+                application_monitoring.config.applications().len()
             );
         }
 

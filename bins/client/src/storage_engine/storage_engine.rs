@@ -1,4 +1,4 @@
-use crate::application_maintenance::maintenance_registry::MaintenanceStorageEngine;
+use crate::application_monitoring::maintenance_registry::MaintenanceStorageEngine;
 use crate::entities::{
     application_checks, application_maintenance, container_runtime_stats, container_stats,
     cpu_core_stats, cpu_stats, error, memory_stats, network_stats, partition_entry,
