@@ -1,5 +1,7 @@
 //! Converts SeaORM entity models (as stored in the DB) into the proto metric types.
 
+use open_eye::collector::journal::collector::JournalEntry;
+
 use crate::entities::{
     container_runtime_stats, container_stats, cpu_core_stats, cpu_stats, error, memory_stats,
     network_stats, partition_entry, partition_stats, process_stats, processes_stats,
@@ -7,9 +9,38 @@ use crate::entities::{
 };
 use crate::grpc::v1::metrics::{
     ContainerMetrics, ContainerRuntimeMetrics, CoreMetrics, CpuMetrics, ErrorStatsMetrics,
-    MemoryMetrics, NetworkMetrics, PartitionEntry, PartitionMetrics, ProcessStats,
+    JournalMetrics, MemoryMetrics, NetworkMetrics, PartitionEntry, PartitionMetrics, ProcessStats,
     ProcessStatsKind, ProcessesStats, SpeedtestMetrics, SystemMetrics, TunnelAccessLogMetrics,
 };
+
+pub fn journal_metrics(entry: JournalEntry) -> JournalMetrics {
+    JournalMetrics {
+        collected_at: entry.timestamp.map(|t| to_timestamp(t.fixed_offset())),
+        message: entry.message,
+        priority: entry.priority.map(u32::from),
+        unit: entry.unit,
+        identifier: entry.identifier,
+        pid: entry.pid,
+        uid: entry.uid,
+        gid: entry.gid,
+        command: entry.command,
+        executable: entry.executable,
+        command_line: entry.command_line,
+        hostname: entry.hostname,
+        transport: entry.transport,
+        boot_id: entry.boot_id,
+        cursor: entry.cursor,
+        fields: entry
+            .fields
+            .into_iter()
+            .filter(|(_, value)| !value.is_null())
+            .map(|(key, value)| match value {
+                serde_json::Value::String(text) => (key, text),
+                other => (key, other.to_string()),
+            })
+            .collect(),
+    }
+}
 
 fn to_timestamp(time: chrono::DateTime<chrono::FixedOffset>) -> prost_types::Timestamp {
     prost_types::Timestamp {

@@ -1,0 +1,46 @@
+syntax = "proto3";
+
+package observer.v1.metrics;
+
+import "observer/v1/time_query.proto";
+
+import "google/protobuf/timestamp.proto";
+
+// request
+message JournalRequest {
+  // last_n is not supported by observers running on macOS.
+  observer.v1.TimeQuery time_query = 1;
+}
+
+// response
+message JournalResponse {
+  // Ordered oldest first.
+  repeated JournalMetrics items = 1;
+
+  // Set when the logs could not be read, `items` is empty then.
+  optional string error = 2;
+
+  // Set when older entries were left out to stay below the gRPC message limit.
+  bool truncated = 3;
+}
+
+message JournalMetrics {
+  google.protobuf.Timestamp collected_at = 1; // time the entry was logged
+  optional string message = 2;
+  optional uint32 priority = 3;
+  optional string unit = 4;
+  optional string identifier = 5;
+  optional uint32 pid = 6;
+  optional uint32 uid = 7;
+  optional uint32 gid = 8;
+  optional string command = 9;
+  optional string executable = 10;
+  optional string command_line = 11;
+  optional string hostname = 12;
+  optional string transport = 13;
+  optional string boot_id = 14;
+  optional string cursor = 15;
+
+  // Every raw field of the entry, non string values are JSON encoded.
+  map<string, string> fields = 16;
+}

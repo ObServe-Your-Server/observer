@@ -5,6 +5,7 @@ package observer.v1;
 import "observer/v1/metrics/container_runtime.proto";
 import "observer/v1/metrics/cpu.proto";
 import "observer/v1/metrics/error_stats.proto";
+import "observer/v1/metrics/journal.proto";
 import "observer/v1/metrics/partition.proto";
 import "observer/v1/metrics/memory.proto";
 import "observer/v1/metrics/network.proto";
@@ -33,6 +34,8 @@ message MetricsResponse {
     observer.v1.statistics.RecapResponse recap_response = 13;
 
     FullResponse full_response = 10;
+
+    observer.v1.metrics.JournalResponse journal_response = 14;
   }
 }
 

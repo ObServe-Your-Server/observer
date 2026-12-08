@@ -12,7 +12,12 @@ use crate::grpc::v1::statistics::{
 use crate::grpc::v1::{FullRequest, MetricsRequest, MetricsResponse, TimeQuery, TimeRange};
 use crate::storage_engine::storage_engine::StorageEngine;
 use chrono::{DateTime, TimeZone, Utc};
+use open_eye::collector::journal::collector::{JournalLogs, JournalQuery};
 use std::sync::Arc;
+use tonic_prost::prost::Message;
+
+/// gRPC receivers reject messages over 4 MB, this leaves room for the envelope.
+const MAX_JOURNAL_RESPONSE_BYTES: usize = 3_500_000;
 
 pub async fn build_metrics_response(
     storage_engine: Arc<StorageEngine>,
@@ -57,6 +62,7 @@ pub async fn build_metrics_response(
         RequestedMetric::TunnelAccessLogRequest(r) => {
             build_tunnel_access_log_response(storage_engine, range_of(&r.time_query)).await
         }
+        RequestedMetric::JournalRequest(r) => build_journal_response(range_of(&r.time_query)).await,
         RequestedMetric::RecapRequest(r) => build_recap_response(storage_engine, r).await,
         RequestedMetric::FullRequest(r) => {
             build_full_response(storage_engine, range_of(&r.time_query)).await
@@ -245,6 +251,9 @@ async fn build_full_response(
             Some(ReturnedMetric::TunnelAccessLogResponse(r)) => {
                 full.tunnel_access_log_response = Some(r)
             }
+            Some(ReturnedMetric::JournalResponse(_)) => {
+                log::warn!("journal response in full metrics, ignoring")
+            }
             Some(ReturnedMetric::RecapResponse(_)) => {
                 log::warn!("recap response in full metrics, ignoring")
             }
@@ -256,6 +265,58 @@ async fn build_full_response(
     }
 
     Some(ReturnedMetric::FullResponse(full))
+}
+
+async fn build_journal_response(query_range: QueryRange) -> Option<ReturnedMetric> {
+    let query = match query_range {
+        QueryRange::Between(since, until) => JournalQuery::Range { since, until },
+        QueryRange::LastN(n) => JournalQuery::Last(u32::try_from(n).unwrap_or(u32::MAX)),
+    };
+    let logs = JournalLogs::query(query).await;
+
+    // unlike the stored metrics the error is sent back, so the caller knows what is wrong
+    let (items, error) = match logs {
+        Ok(logs) => (
+            logs.entries
+                .into_iter()
+                .map(metrics_mapping::journal_metrics)
+                .collect(),
+            None,
+        ),
+        Err(e) => {
+            log::error!("failed to build journal response: {e}");
+            (Vec::new(), Some(e.to_string()))
+        }
+    };
+
+    let (items, truncated) = newest_fitting(items, MAX_JOURNAL_RESPONSE_BYTES);
+
+    Some(ReturnedMetric::JournalResponse(
+        crate::grpc::v1::metrics::JournalResponse {
+            items,
+            error,
+            truncated,
+        },
+    ))
+}
+
+/// Keeps the newest entries (the end of the list) which fit into `max_bytes`.
+/// The flag tells whether older ones were dropped.
+fn newest_fitting<T: Message>(mut items: Vec<T>, max_bytes: usize) -> (Vec<T>, bool) {
+    let mut size = 0;
+    let fitting = items
+        .iter()
+        .rev()
+        .take_while(|item| {
+            // every list element also carries a tag and its length
+            size += item.encoded_len() + 6;
+            size <= max_bytes
+        })
+        .count();
+    let dropped = items.len() - fitting;
+    items.drain(..dropped);
+
+    (items, dropped > 0)
 }
 
 async fn build_tunnel_access_log_response(
@@ -546,4 +607,43 @@ async fn build_cpu_response(
     Some(ReturnedMetric::CpuResponse(
         crate::grpc::v1::metrics::CpuResponse { items },
     ))
+}
+
+#[cfg(test)]
+mod journal_tests {
+    use super::*;
+
+    #[test]
+    fn drops_the_oldest_entries_over_the_limit() {
+        let entry = |text: &str| crate::grpc::v1::metrics::JournalMetrics {
+            message: Some(text.repeat(100)),
+            ..Default::default()
+        };
+        let items = vec![entry("a"), entry("b"), entry("c")];
+
+        let (kept, truncated) = newest_fitting(items.clone(), 250);
+        assert_eq!(kept, items[1..]);
+        assert!(truncated);
+
+        let (kept, truncated) = newest_fitting(items.clone(), 1000);
+        assert_eq!(kept, items);
+        assert!(!truncated);
+    }
+
+    #[tokio::test]
+    async fn reversed_range_returns_an_error() {
+        let start = Utc.timestamp_opt(20, 0).unwrap();
+        let end = Utc.timestamp_opt(10, 0).unwrap();
+
+        let response = build_journal_response(QueryRange::Between(start, end)).await;
+
+        let Some(ReturnedMetric::JournalResponse(response)) = response else {
+            panic!("expected a journal response");
+        };
+        assert!(response.items.is_empty());
+        assert_eq!(
+            response.error.as_deref(),
+            Some("since must not be after until")
+        );
+    }
 }

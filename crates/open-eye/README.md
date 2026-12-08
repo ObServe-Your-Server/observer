@@ -14,6 +14,7 @@ The following collectors are planned:
 - Disk
 - Docker
 - GPU
+- Journal (`journalctl` on Linux, `log show` on macOS without last-n)
 - Network
 - Processes
 - RAM

@@ -1,6 +1,7 @@
 pub mod container_runtime;
 pub mod cpu;
 pub mod gpu;
+pub mod journal;
 pub mod memory;
 pub mod network;
 pub mod partition;
