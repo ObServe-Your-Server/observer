@@ -69,3 +69,83 @@ impl MaintenanceRegistry {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::Result;
+    use async_trait::async_trait;
+    use chrono::{DateTime, Utc};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    struct MockStorageEngine {
+        maintenance: Mutex<HashMap<String, DateTime<Utc>>>,
+    }
+
+    #[async_trait]
+    impl MaintenanceStorageEngine for MockStorageEngine {
+        async fn load_maintenance(&self) -> Result<Vec<(String, DateTime<Utc>)>> {
+            let maintenance = self.maintenance.lock().unwrap();
+            Ok(maintenance.iter().map(|(k, v)| (k.clone(), *v)).collect())
+        }
+
+        async fn start_maintenance(&self, slug: &str, started_at: DateTime<Utc>) -> Result<()> {
+            let mut maintenance = self.maintenance.lock().unwrap();
+            maintenance.insert(slug.to_string(), started_at);
+            Ok(())
+        }
+
+        async fn end_maintenance(&self, slug: &str) -> Result<()> {
+            let mut maintenance = self.maintenance.lock().unwrap();
+            maintenance.remove(slug);
+            Ok(())
+        }
+    }
+
+    fn storage(rows: &[(&str, DateTime<Utc>)]) -> Arc<MockStorageEngine> {
+        Arc::new(MockStorageEngine {
+            maintenance: Mutex::new(
+                rows.iter()
+                    .map(|(slug, started_at)| (slug.to_string(), *started_at))
+                    .collect(),
+            ),
+        })
+    }
+
+    #[tokio::test]
+    async fn load_picks_up_stored_maintenance() {
+        let started_at = Utc::now();
+        let registry = MaintenanceRegistry::load(storage(&[("web", started_at)]))
+            .await
+            .unwrap();
+
+        assert_eq!(registry.started_at("web"), Some(started_at));
+        assert!(!registry.is_active("other"));
+    }
+
+    #[tokio::test]
+    async fn set_updates_registry_and_storage() {
+        let storage = storage(&[]);
+        let registry = MaintenanceRegistry::load(storage.clone()).await.unwrap();
+
+        registry.set("web", true).await.unwrap();
+        assert!(registry.is_active("web"));
+        assert!(storage.maintenance.lock().unwrap().contains_key("web"));
+
+        registry.set("web", false).await.unwrap();
+        assert!(!registry.is_active("web"));
+        assert!(storage.maintenance.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn setting_active_twice_keeps_started_at() {
+        let registry = MaintenanceRegistry::load(storage(&[])).await.unwrap();
+
+        registry.set("web", true).await.unwrap();
+        let started_at = registry.started_at("web");
+        registry.set("web", true).await.unwrap();
+
+        assert_eq!(registry.started_at("web"), started_at);
+    }
+}
