@@ -11,6 +11,7 @@ mod m20260713_143634_system_stats;
 mod m20260813_115107_tunnel_access_log;
 mod m20260813_115239_errors;
 mod m20261206_150000_application_checks;
+mod m20261208_144300_application_maintenance;
 
 pub struct Migrator;
 

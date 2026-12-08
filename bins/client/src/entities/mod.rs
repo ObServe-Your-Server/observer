@@ -3,6 +3,7 @@
 pub mod prelude;
 
 pub mod application_checks;
+pub mod application_maintenance;
 pub mod container_runtime_stats;
 pub mod container_stats;
 pub mod cpu_core_stats;

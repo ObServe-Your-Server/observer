@@ -376,7 +376,7 @@ impl StorageEngine {
         rows.reverse();
         Ok(rows)
     }
-    
+
     pub async fn application_availability_percent(
         &self,
         slug: &str,
