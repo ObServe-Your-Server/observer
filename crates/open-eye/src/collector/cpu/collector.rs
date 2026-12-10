@@ -42,7 +42,8 @@ impl CpuStats {
     /// assert!(stats.cpu_usage_percent >= 0.0 && stats.cpu_usage_percent <= 100.0);
     /// ```
     pub fn get_current_stats() -> CpuStats {
-        let mut sys = System::new_with_specifics(RefreshKind::nothing());
+        let mut sys = System::new_with_specifics(RefreshKind::nothing())
+            .expect("system information is not supported on this platform");
         sys.refresh_cpu_all();
         std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL + Duration::from_millis(200));
         sys.refresh_cpu_all();
@@ -52,10 +53,9 @@ impl CpuStats {
             None => "Not found".to_string(),
         };
         let cpu_count = sys.cpus().iter().count() as u16;
-        #[allow(clippy::clone_on_copy)]
-        let cpu_physical_count = System::physical_core_count().get_or_insert(0).clone() as u16;
+        let cpu_physical_count = System::physical_core_count().unwrap_or(0) as u16;
         let cpu_usage_percent =
-            sys.cpus().iter().map(|c| c.cpu_usage()).sum::<f32>() / sys.cpus().len() as f32;
+            sys.cpus().iter().map(|c| c.usage()).sum::<f32>() / sys.cpus().len() as f32;
         #[allow(clippy::clone_on_copy)]
         let cpu_temperature_celsius = get_cpu_temperature().get_or_insert(0.0).clone();
         let core_information = get_core_information(&sys);
@@ -77,7 +77,7 @@ fn get_core_information(sys: &System) -> Vec<Core> {
     for c in sys.cpus() {
         res.push(Core {
             core_name: c.brand().to_string(),
-            core_usage_percent: c.cpu_usage(),
+            core_usage_percent: c.usage(),
             core_frequency_mhz: c.frequency(),
         });
     }
@@ -85,7 +85,7 @@ fn get_core_information(sys: &System) -> Vec<Core> {
 }
 
 fn get_cpu_temperature() -> Option<f32> {
-    let components = Components::new_with_refreshed_list();
+    let components = Components::new_with_refreshed_list().ok()?;
     components
         .iter()
         .find(|c| {
@@ -147,7 +147,7 @@ mod tests {
 
     #[test]
     fn all_output() {
-        let mut sys = System::new_all();
+        let mut sys = System::new_all().unwrap();
         sys.refresh_all();
 
         std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL + Duration::from_millis(200));
@@ -168,10 +168,10 @@ mod tests {
         println!("physical core count: {:?}", System::physical_core_count());
 
         let usage_percent =
-            sys.cpus().iter().map(|c| c.cpu_usage()).sum::<f32>() / sys.cpus().len() as f32;
+            sys.cpus().iter().map(|c| c.usage()).sum::<f32>() / sys.cpus().len() as f32;
         println!("cpu usage: {}", usage_percent);
 
-        let components = Components::new_with_refreshed_list();
+        let components = Components::new_with_refreshed_list().unwrap();
         let temp_celsius = components
             .iter()
             .find(|c| {
@@ -198,7 +198,7 @@ mod tests {
 
         println!();
 
-        let disk_info = Disks::new_with_refreshed_list();
+        let disk_info = Disks::new_with_refreshed_list().unwrap();
         for disk in disk_info.into_iter() {
             println!("{:?}", disk.name());
             println!("{:?}", disk.total_space());

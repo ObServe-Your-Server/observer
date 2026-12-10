@@ -21,7 +21,7 @@ pub struct ProcessesStats {
 impl ProcessStats {
     pub fn get_current_stats(top_n: Option<u8>) -> ProcessesStats {
         let top_n = top_n.unwrap_or(10) as usize;
-        let mut sys = System::new_all();
+        let mut sys = System::new_all().expect("system information is not supported on this platform");
         sys.refresh_processes(ProcessesToUpdate::All, true);
         let mut processes: Vec<ProcessStats> = sys
             .processes()

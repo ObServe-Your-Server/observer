@@ -41,12 +41,12 @@ fn is_private(addr: &IpAddr) -> bool {
 /// Fallback for when no default route exists (offline host, isolated netns)
 /// prefers private IPv4, then private IPv6, breaking ties on interface name
 fn scan_interfaces_for_ip(networks: &Networks) -> Option<IpAddr> {
-    let mut candidates: Vec<(&str, IpAddr)> = networks
+    let mut candidates: Vec<(std::borrow::Cow<str>, IpAddr)> = networks
         .iter()
         .flat_map(|(name, n)| {
             n.ip_networks()
                 .iter()
-                .map(move |ip| (name.as_str(), ip.addr))
+                .map(move |ip| (name.to_string_lossy(), ip.addr))
         })
         .filter(|(_, addr)| {
             !addr.is_loopback()
@@ -55,7 +55,7 @@ fn scan_interfaces_for_ip(networks: &Networks) -> Option<IpAddr> {
                 && is_private(addr)
         })
         .collect();
-    candidates.sort_by_key(|(name, addr)| (!addr.is_ipv4(), *name));
+    candidates.sort_by_key(|(name, addr)| (!addr.is_ipv4(), name.clone()));
     candidates.first().map(|(_, addr)| *addr)
 }
 
@@ -81,7 +81,8 @@ impl NetworkStats {
     /// assert!(!stats.local_ip.is_empty());
     /// ```
     pub fn get_current_stats() -> NetworkStats {
-        let networks = Networks::new_with_refreshed_list();
+        let networks = Networks::new_with_refreshed_list()
+            .expect("network information is not supported on this platform");
         let route_addr = route_probe_addr();
         let local_ip = route_addr
             .filter(is_private)
@@ -139,7 +140,7 @@ mod tests {
     fn local_ip_is_not_loopback_or_placeholder() {
         // Skip rather than fail where the sandbox genuinely has no route.
         if route_probe_addr().filter(is_private).is_none()
-            && scan_interfaces_for_ip(&sysinfo::Networks::new_with_refreshed_list()).is_none()
+            && scan_interfaces_for_ip(&sysinfo::Networks::new_with_refreshed_list().unwrap()).is_none()
         {
             return;
         }
@@ -155,7 +156,7 @@ mod tests {
 
     #[test]
     fn traffic_is_counted_on_route_interface() {
-        let networks = sysinfo::Networks::new_with_refreshed_list();
+        let networks = sysinfo::Networks::new_with_refreshed_list().unwrap();
         let Some(addr) = route_probe_addr() else {
             return;
         };

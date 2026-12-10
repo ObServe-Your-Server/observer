@@ -24,10 +24,10 @@ impl SystemStats {
     /// ```
     pub fn get_current_stats() -> SystemStats {
         SystemStats {
-            os_name: System::long_os_version(),
-            uptime_seconds: System::uptime(),
-            host_name: System::host_name(),
-            kernel_version: System::kernel_long_version(),
+            os_name: System::long_os_version().ok(),
+            uptime_seconds: System::uptime().unwrap_or(0),
+            host_name: System::host_name().ok(),
+            kernel_version: System::kernel_long_version().unwrap_or_default(),
             collected_at: Utc::now(),
         }
     }

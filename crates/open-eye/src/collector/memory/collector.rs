@@ -22,7 +22,8 @@ impl DataCreationTime for MemoryStats {
 
 impl MemoryStats {
     pub fn get_current_stats() -> MemoryStats {
-        let mut sys = System::new_with_specifics(RefreshKind::nothing());
+        let mut sys = System::new_with_specifics(RefreshKind::nothing())
+            .expect("system information is not supported on this platform");
         sys.refresh_memory();
 
         MemoryStats {
@@ -78,7 +79,7 @@ mod tests {
 
     #[test]
     fn get_all_memory_stats_test() {
-        let mut sys = System::new_all();
+        let mut sys = System::new_all().unwrap();
         sys.refresh_all();
         std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL + Duration::from_millis(200));
         sys.refresh_all();
