@@ -11,6 +11,8 @@ use open_eye::collector::uptime::collector::{CheckOutcome, check_http, check_tcp
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+const MAINTENANCE_MESSAGE: &str = "Under maintenance";
+
 #[async_trait]
 pub trait ApplicationCheckStorageEngine: Send + Sync {
     async fn save_application_check(
@@ -214,7 +216,17 @@ impl ApplicationCheckJob {
 #[async_trait]
 impl JobTrait for ApplicationCheckJob {
     async fn run(&self) -> Result<()> {
-        let outcome = self.probe().await;
+        let outcome = if self.maintenance.is_active(&self.application.slug) {
+            CheckOutcome {
+                up: false,
+                latency_ms: None,
+                status_code: None,
+                message: MAINTENANCE_MESSAGE.to_string(),
+                checked_at: Utc::now(),
+            }
+        } else {
+            self.probe().await
+        };
         self.handle(outcome).await;
         Ok(())
     }
@@ -230,6 +242,7 @@ mod tests {
     #[derive(Default)]
     struct FakeStorage {
         saved: Mutex<Vec<CheckResult>>,
+        messages: Mutex<Vec<String>>,
         fail: bool,
     }
 
@@ -239,12 +252,13 @@ mod tests {
             &self,
             _slug: &str,
             result: CheckResult,
-            _outcome: &CheckOutcome,
+            outcome: &CheckOutcome,
         ) -> Result<()> {
             if self.fail {
                 return Err(anyhow!("db gone"));
             }
             self.saved.lock().unwrap().push(result);
+            self.messages.lock().unwrap().push(outcome.message.clone());
             Ok(())
         }
     }
@@ -403,5 +417,42 @@ mod tests {
         let job = job(0, true, storage, sender).await;
 
         assert!(job.run().await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn maintenance_skips_probe_and_stays_silent() {
+        let storage = Arc::new(FakeStorage::default());
+        let sender = Arc::new(FakeSender::default());
+        let job = job(0, true, storage.clone(), sender.clone()).await;
+        job.maintenance.set("web", true).await.unwrap();
+
+        job.run().await.unwrap();
+
+        assert_eq!(
+            *storage.saved.lock().unwrap(),
+            vec![CheckResult::Maintenance]
+        );
+        assert_eq!(*storage.messages.lock().unwrap(), vec![MAINTENANCE_MESSAGE]);
+        assert!(sender.titles.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn down_after_maintenance_alerts_again() {
+        let storage = Arc::new(FakeStorage::default());
+        let sender = Arc::new(FakeSender::default());
+        let job = job(0, true, storage.clone(), sender.clone()).await;
+
+        feed(&job, &[false]).await;
+        job.maintenance.set("web", true).await.unwrap();
+        feed(&job, &[false, true]).await;
+        job.maintenance.set("web", false).await.unwrap();
+        feed(&job, &[false]).await;
+
+        use CheckResult::*;
+        assert_eq!(
+            *storage.saved.lock().unwrap(),
+            vec![Down, Maintenance, Maintenance, Down]
+        );
+        assert_eq!(*sender.titles.lock().unwrap(), vec!["WEB DOWN", "WEB DOWN"]);
     }
 }

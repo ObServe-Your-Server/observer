@@ -18,9 +18,17 @@ impl ApplicationMonitoring {
         config: ApplicationsConfig,
         storage: Arc<dyn MaintenanceStorageEngine>,
     ) -> Result<ApplicationMonitoring> {
+        let maintenance = MaintenanceRegistry::load(storage).await?;
+        //application removed from config would come back in maintenance once reused
+        for slug in maintenance.active_slugs() {
+            if config.application(&slug).is_none() {
+                maintenance.set(&slug, false).await?;
+            }
+        }
+
         Ok(ApplicationMonitoring {
             config,
-            maintenance: Arc::new(MaintenanceRegistry::load(storage).await?),
+            maintenance: Arc::new(maintenance),
         })
     }
 }

@@ -41,5 +41,6 @@ message MetricsRequest {
     FullRequest full_request = 13;
 
     observer.v1.metrics.ApplicationRequest application_request = 14;
+    observer.v1.metrics.SetApplicationMaintenanceRequest set_application_maintenance_request = 15;
   }
 }

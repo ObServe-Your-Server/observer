@@ -10,9 +10,18 @@ message ApplicationRequest {
   int64 availability_window_secs = 2;
 }
 
+message SetApplicationMaintenanceRequest {
+  string slug = 1;
+  bool active = 2;
+}
+
 // response
 message ApplicationResponse {
   repeated Application items = 1;
+}
+
+message SetApplicationMaintenanceResponse {
+  Application application = 1;
 }
 
 enum ApplicationStatus {
@@ -41,6 +50,7 @@ message Application {
   bool under_maintenance = 7;
   repeated ApplicationCheck checks = 8;
   google.protobuf.Timestamp next_check_at = 9;
+  google.protobuf.Timestamp maintenance_started_at = 10;
 }
 
 message ApplicationCheck {

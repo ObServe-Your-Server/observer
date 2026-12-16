@@ -390,6 +390,7 @@ impl StorageEngine {
             application_checks::Entity::find()
                 .filter(application_checks::Column::Slug.eq(slug))
                 .filter(application_checks::Column::CheckedAt.between(start, end))
+                .filter(application_checks::Column::Result.ne(CheckResult::Maintenance.as_str()))
         };
         let total = in_window().count(db).await?;
         if total == 0 {
@@ -1668,12 +1669,28 @@ mod tests {
             None
         );
 
-        // pending counts as available, the check outside the window is ignored
+        save_check(
+            &engine,
+            "web",
+            CheckResult::Maintenance,
+            now - chrono::Duration::minutes(6),
+        )
+        .await;
+        assert_eq!(
+            engine
+                .application_availability_percent("web", start, now)
+                .await
+                .unwrap(),
+            None
+        );
+
+        // pending counts as available, maintenance and the check outside the window are ignored
         for result in [
             CheckResult::Up,
             CheckResult::Up,
             CheckResult::Pending,
             CheckResult::Down,
+            CheckResult::Maintenance,
         ] {
             save_check(&engine, "web", result, now - chrono::Duration::minutes(5)).await;
         }

@@ -3,6 +3,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 use std::sync::{Arc, PoisonError, RwLock};
+use tokio::sync::Mutex;
 
 #[async_trait]
 pub trait MaintenanceStorageEngine: Send + Sync {
@@ -14,6 +15,7 @@ pub trait MaintenanceStorageEngine: Send + Sync {
 pub struct MaintenanceRegistry {
     storage: Arc<dyn MaintenanceStorageEngine>,
     active: RwLock<HashMap<String, DateTime<Utc>>>,
+    toggle: Mutex<()>,
 }
 
 impl MaintenanceRegistry {
@@ -27,6 +29,7 @@ impl MaintenanceRegistry {
         Ok(MaintenanceRegistry {
             storage,
             active: RwLock::new(active),
+            toggle: Mutex::new(()),
         })
     }
 
@@ -42,31 +45,36 @@ impl MaintenanceRegistry {
         self.started_at(slug).is_some()
     }
 
+    pub fn active_slugs(&self) -> Vec<String> {
+        self.active
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect()
+    }
+
     pub async fn set(&self, slug: &str, active: bool) -> Result<()> {
+        let _guard = self.toggle.lock().await;
         if self.is_active(slug) == active {
             return Ok(());
         }
 
-        if self.is_active(slug) {
-            if !active {
-                self.storage.end_maintenance(slug).await?;
-                self.active
-                    .write()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(slug);
-            }
-            Ok(())
+        if active {
+            let started_at = Utc::now();
+            self.storage.start_maintenance(slug, started_at).await?;
+            self.active
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(slug.to_string(), started_at);
         } else {
-            if active {
-                let started_at = Utc::now();
-                self.storage.start_maintenance(slug, started_at).await?;
-                self.active
-                    .write()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(slug.to_string(), started_at);
-            }
-            Ok(())
+            self.storage.end_maintenance(slug).await?;
+            self.active
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(slug);
         }
+        Ok(())
     }
 }
 
@@ -147,5 +155,18 @@ mod tests {
         registry.set("web", true).await.unwrap();
 
         assert_eq!(registry.started_at("web"), started_at);
+    }
+
+    #[tokio::test]
+    async fn concurrent_toggles_start_maintenance_once() {
+        let storage = storage(&[]);
+        let registry = MaintenanceRegistry::load(storage.clone()).await.unwrap();
+
+        let (a, b) = tokio::join!(registry.set("web", true), registry.set("web", true));
+        a.unwrap();
+        b.unwrap();
+
+        assert_eq!(registry.active_slugs(), vec!["web".to_string()]);
+        assert_eq!(storage.maintenance.lock().unwrap().len(), 1);
     }
 }

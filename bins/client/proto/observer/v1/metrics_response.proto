@@ -36,6 +36,7 @@ message MetricsResponse {
     FullResponse full_response = 10;
 
     observer.v1.metrics.ApplicationResponse application_response = 14;
+    observer.v1.metrics.SetApplicationMaintenanceResponse set_application_maintenance_response = 15;
   }
 }
 

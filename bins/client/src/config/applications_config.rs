@@ -183,6 +183,10 @@ impl ApplicationsConfig {
         Ok(applications_config)
     }
 
+    pub fn application(&self, slug: &str) -> Option<&Application> {
+        self.applications.iter().find(|app| app.slug == slug)
+    }
+
     fn validate_config(applications_config: &ApplicationsConfig) -> Result<()> {
         let defaults = &applications_config.defaults;
         Self::validate_timing(defaults.interval_secs, defaults.timeout_secs, "defaults")?;

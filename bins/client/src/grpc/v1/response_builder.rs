@@ -5,6 +5,7 @@ use crate::grpc::v1::metrics::container_runtime_request::MessageType;
 use crate::grpc::v1::metrics::container_runtime_response;
 use crate::grpc::v1::metrics::{
     ApplicationCheck, ApplicationRequest, ApplicationResponse, ApplicationStatus, CheckResult,
+    SetApplicationMaintenanceRequest, SetApplicationMaintenanceResponse,
 };
 use crate::grpc::v1::metrics_mapping;
 use crate::grpc::v1::metrics_request::RequestedMetric;
@@ -15,6 +16,7 @@ use crate::grpc::v1::statistics::{
     RecapStat,
 };
 use crate::grpc::v1::{FullRequest, MetricsRequest, MetricsResponse, TimeQuery, TimeRange};
+use crate::logging::LogTarget;
 use crate::storage_engine::storage_engine::StorageEngine;
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use std::sync::Arc;
@@ -72,6 +74,9 @@ pub async fn build_metrics_response(
         }
         RequestedMetric::ApplicationRequest(r) => {
             build_application_response(storage_engine, application_monitoring, r).await
+        }
+        RequestedMetric::SetApplicationMaintenanceRequest(r) => {
+            set_application_maintenance(storage_engine, application_monitoring, r).await
         }
     };
 
@@ -266,6 +271,9 @@ async fn build_full_response(
             Some(ReturnedMetric::ApplicationResponse(_)) => {
                 log::warn!("application response in full metrics, ignoring")
             }
+            Some(ReturnedMetric::SetApplicationMaintenanceResponse(_)) => {
+                log::warn!("maintenance response in full metrics, ignoring")
+            }
             None => {}
         }
     }
@@ -434,8 +442,8 @@ async fn build_application_response(
         |application| {
             build_application(
                 &storage_engine,
+                &application_monitoring,
                 application,
-                application.interval_secs(application_monitoring.config.defaults()),
                 history_count,
                 start,
                 end,
@@ -449,14 +457,79 @@ async fn build_application_response(
     }))
 }
 
+//answers with the application after the change so the frontend can render the actual state
+async fn set_application_maintenance(
+    storage_engine: Arc<StorageEngine>,
+    application_monitoring: Option<Arc<ApplicationMonitoring>>,
+    request: SetApplicationMaintenanceRequest,
+) -> Option<ReturnedMetric> {
+    let Some(application_monitoring) = application_monitoring else {
+        log::warn!(
+            target: LogTarget::ApplicationMonitoring.as_str(),
+            "maintenance requested for {} but no applications are configured",
+            request.slug
+        );
+        return None;
+    };
+    let Some(application) = application_monitoring.config.application(&request.slug) else {
+        log::warn!(
+            target: LogTarget::ApplicationMonitoring.as_str(),
+            "maintenance requested for unknown application {}",
+            request.slug
+        );
+        return None;
+    };
+
+    if let Err(e) = application_monitoring
+        .maintenance
+        .set(&application.slug, request.active)
+        .await
+    {
+        log::error!(
+            target: LogTarget::ApplicationMonitoring.as_str(),
+            "[{}] changing maintenance failed: {e}",
+            application.slug
+        );
+        return None;
+    }
+    log::info!(
+        target: LogTarget::ApplicationMonitoring.as_str(),
+        "[{}] maintenance {}",
+        application.slug,
+        if request.active { "started" } else { "ended" }
+    );
+
+    let end = Utc::now();
+    let start = end - Duration::seconds(DEFAULT_AVAILABILITY_WINDOW_SECS);
+    let application = build_application(
+        &storage_engine,
+        &application_monitoring,
+        application,
+        DEFAULT_APPLICATION_HISTORY_COUNT,
+        start,
+        end,
+    )
+    .await;
+
+    Some(ReturnedMetric::SetApplicationMaintenanceResponse(
+        SetApplicationMaintenanceResponse {
+            application: Some(application),
+        },
+    ))
+}
+
 async fn build_application(
     storage_engine: &StorageEngine,
+    application_monitoring: &ApplicationMonitoring,
     application: &Application,
-    interval_secs: u32,
     history_count: u32,
     start: DateTime<Utc>,
     end: DateTime<Utc>,
 ) -> crate::grpc::v1::metrics::Application {
+    let interval_secs = application.interval_secs(application_monitoring.config.defaults());
+    let maintenance_started_at = application_monitoring
+        .maintenance
+        .started_at(&application.slug);
     let (checks, availability) = tokio::join!(
         storage_engine.get_application_checks_latest(&application.slug, history_count as u64),
         storage_engine.application_availability_percent(&application.slug, start, end),
@@ -497,14 +570,21 @@ async fn build_application(
         target: application.target(),
         interval_secs,
         availability_percent,
-        status: application_status(&checks).into(),
-        under_maintenance: false,
+        status: application_status(maintenance_started_at.is_some(), &checks).into(),
+        under_maintenance: maintenance_started_at.is_some(),
         checks,
         next_check_at,
+        maintenance_started_at: maintenance_started_at.map(|started_at| prost_types::Timestamp {
+            seconds: started_at.timestamp(),
+            nanos: started_at.timestamp_subsec_nanos() as i32,
+        }),
     }
 }
 
-fn application_status(checks: &[ApplicationCheck]) -> ApplicationStatus {
+fn application_status(under_maintenance: bool, checks: &[ApplicationCheck]) -> ApplicationStatus {
+    if under_maintenance {
+        return ApplicationStatus::Maintenance;
+    }
     let newest = checks
         .iter()
         .rev()
@@ -679,6 +759,7 @@ async fn build_cpu_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::application_monitoring::maintenance_registry::MaintenanceStorageEngine;
     use crate::config::applications_config::{
         ApplicationCheck as CheckConfig, ApplicationDefaults, ApplicationsConfig,
     };
@@ -711,8 +792,12 @@ mod tests {
         ];
         for (results, expected) in cases {
             let checks: Vec<_> = results.iter().copied().map(check).collect();
-            assert_eq!(application_status(&checks), expected, "{results:?}");
+            assert_eq!(application_status(false, &checks), expected, "{results:?}");
         }
+        assert_eq!(
+            application_status(true, &[check(Up)]),
+            ApplicationStatus::Maintenance
+        );
     }
 
     fn app(slug: &str, interval_secs: Option<u32>) -> Application {
@@ -802,6 +887,118 @@ mod tests {
         assert!(new.checks.is_empty());
         assert!(new.next_check_at.is_none());
 
+        engine.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn set_application_maintenance_toggles_and_reports_state() {
+        let dir = TempDir::new().unwrap();
+        let engine = Arc::new(
+            StorageEngine::new(format!(
+                "sqlite://{}?mode=rwc",
+                dir.path().join("test.db").display()
+            ))
+            .connect_to_db_and_migrate()
+            .await
+            .unwrap(),
+        );
+        let config = ApplicationsConfig {
+            defaults: ApplicationDefaults {
+                interval_secs: 30,
+                timeout_secs: 10,
+                retries: 0,
+                notify: true,
+            },
+            applications: vec![app("web", None)],
+        };
+        let monitoring = Arc::new(
+            ApplicationMonitoring::load(config, engine.clone())
+                .await
+                .unwrap(),
+        );
+        let request = |slug: &str, active: bool| SetApplicationMaintenanceRequest {
+            slug: slug.to_string(),
+            active,
+        };
+
+        let Some(ReturnedMetric::SetApplicationMaintenanceResponse(response)) =
+            set_application_maintenance(
+                engine.clone(),
+                Some(monitoring.clone()),
+                request("web", true),
+            )
+            .await
+        else {
+            panic!("expected a maintenance response");
+        };
+        let web = response.application.unwrap();
+        assert!(web.under_maintenance);
+        assert_eq!(web.status(), ApplicationStatus::Maintenance);
+        assert!(web.maintenance_started_at.is_some());
+
+        let Some(ReturnedMetric::SetApplicationMaintenanceResponse(response)) =
+            set_application_maintenance(
+                engine.clone(),
+                Some(monitoring.clone()),
+                request("web", false),
+            )
+            .await
+        else {
+            panic!("expected a maintenance response");
+        };
+        let web = response.application.unwrap();
+        assert!(!web.under_maintenance);
+        assert_eq!(web.status(), ApplicationStatus::Unknown);
+        assert!(web.maintenance_started_at.is_none());
+
+        assert!(
+            set_application_maintenance(engine.clone(), Some(monitoring), request("nope", true))
+                .await
+                .is_none()
+        );
+        assert!(
+            set_application_maintenance(engine.clone(), None, request("web", true))
+                .await
+                .is_none()
+        );
+        engine.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn loading_ends_maintenance_of_removed_applications() {
+        let dir = TempDir::new().unwrap();
+        let engine = Arc::new(
+            StorageEngine::new(format!(
+                "sqlite://{}?mode=rwc",
+                dir.path().join("test.db").display()
+            ))
+            .connect_to_db_and_migrate()
+            .await
+            .unwrap(),
+        );
+        engine.start_maintenance("web", Utc::now()).await.unwrap();
+        engine.start_maintenance("gone", Utc::now()).await.unwrap();
+        let config = ApplicationsConfig {
+            defaults: ApplicationDefaults {
+                interval_secs: 30,
+                timeout_secs: 10,
+                retries: 0,
+                notify: true,
+            },
+            applications: vec![app("web", None)],
+        };
+
+        let monitoring = ApplicationMonitoring::load(config, engine.clone())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            monitoring.maintenance.active_slugs(),
+            vec!["web".to_string()]
+        );
+        let stored = engine.load_maintenance().await.unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].0, "web");
         engine.close().await.unwrap();
     }
 
