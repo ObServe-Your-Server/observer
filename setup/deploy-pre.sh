@@ -101,7 +101,7 @@ STAGING_BASE_SERVER_HTTP_URL="https://watch-tower-dev.observe.vision"
 STAGING_PUSH_NOTIFICATION_URL="https://watch-tower-dev.observe.vision/notifications"
 
 DEFAULT_DB_PATH="$DATA_DIR/observer.db"
-DEFAULT_METRICS_RETENTION_HOURS_FULL_RESOLUTION="48"
+DEFAULT_METRICS_RETENTION_HOURS_FULL_RESOLUTION="240" # 10 days
 DEFAULT_METRICS_RETENTION_HOURS_REDUCED_RESOLUTION="960" # 40 days
 DEFAULT_KEEP_EVERY_X_METRICS="5"
 DEFAULT_BASE_METRIC_SECS="2"
@@ -340,15 +340,15 @@ data_cleanup_job_secs  = $DEFAULT_DATA_CLEANUP_JOB_SECS
 [notification_config]
 notification_way = "push_notification"
 
-enable_cpu_notification = true
+enable_cpu_notification = false
 cpu_notify_after        = $DEFAULT_CPU_NOTIFY_AFTER
 cpu_high_percentage     = $DEFAULT_CPU_HIGH_PERCENTAGE
 
-enable_memory_notification = true
+enable_memory_notification = false
 memory_notify_after        = $DEFAULT_MEMORY_NOTIFY_AFTER
 memory_high_percentage     = $DEFAULT_MEMORY_HIGH_PERCENTAGE
 
-enable_disk_notification = true
+enable_disk_notification = false
 disk_notify_after        = $DEFAULT_DISK_NOTIFY_AFTER
 disk_high_percentage     = $DEFAULT_DISK_HIGH_PERCENTAGE
 
