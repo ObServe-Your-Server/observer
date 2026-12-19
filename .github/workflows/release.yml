@@ -19,7 +19,7 @@ jobs:
       contents: write  # required to create the release and upload the binary
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install build tools
         # musl-tools for x86_64 static linking; python3/pip for ziglang (cross-compilation)
