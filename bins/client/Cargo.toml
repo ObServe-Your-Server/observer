@@ -22,7 +22,7 @@ tokio-stream = { version = "0.1", features = ["net"] }
 # "override" exports malloc/free symbols so C code (bundled SQLite) also uses
 # mimalloc instead of musl's fragmenting malloc; #[global_allocator] alone only
 # covers Rust allocations
-mimalloc = { version = "0.1", features = ["override"] }
+mimalloc = { version = "3.7", features = ["override"] }
 
 [dependencies]
 mimalloc = "0.1"# replaces musl's malloc, which fragments badly under multithreaded tokio workloads
